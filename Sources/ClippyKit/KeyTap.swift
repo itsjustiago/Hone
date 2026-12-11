@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 
 /// A system-wide keyboard tap, alive only while the panel is open.
 ///
@@ -17,9 +18,14 @@ final class KeyTap {
     var isRunning: Bool { port != nil }
 
     /// Starts the tap. Returns `false` when the system refuses it (no
-    /// Accessibility permission) so the caller can fall back to activating.
+    /// Accessibility permission), or when an app holds secure input and the tap would
+    /// get no keys, so the caller can fall back to activating.
     @discardableResult
     func start() -> Bool {
+        if IsSecureEventInputEnabled() {
+            stop()
+            return false
+        }
         if port != nil { return true }
 
         let callback: CGEventTapCallBack = { _, type, event, refcon in

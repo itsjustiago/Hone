@@ -11,15 +11,61 @@ import HoneDesign
 /// maps to (⌘X as ⌘C plus a "move" paste, F2 as Return, the side buttons as ⌘[ and
 /// ⌘], a held ⌘Q as one ⌘Q after 0.6 s).
 ///
+/// While an app holds secure input the tap gets no key presses. `SecureInputFallback` hands
+/// the same combinations over as hotkeys, and both go through `handleKey`; the only
+/// difference is where a rewritten key is sent (`KeyOutlet`).
+///
 /// The two window ones are not: ⌥ + arrows and a click on a window's green button
 /// are swallowed and `WindowSnapper` moves the window instead.
 @MainActor
 final class WindowsShortcutsTap {
     private typealias Rules = WindowShortcutRules
 
+    /// Everything outside the process that the key handling reads, so tests can stand in for it.
+    struct Environment {
+        var now: () -> TimeInterval
+        var pasteboardChangeCount: () -> Int
+        /// The pasteboard holds files, which is what a cut in the Finder leaves there.
+        var pasteboardHoldsFiles: () -> Bool
+        /// The Finder (this pid) has the keyboard in a field you type into.
+        var isEditingText: (pid_t) -> Bool
+        /// Runs the block after the delay, on the main queue.
+        var after: (TimeInterval, @escaping @MainActor () -> Void) -> Void
+        var frontmostPID: () -> pid_t?
+        var icon: (pid_t) -> NSImage?
+        /// A fresh ⌘Q at the HID level, as Clippy pastes.
+        var postQuitToSystem: () -> Void
+
+        static let system = Environment(
+            now: { ProcessInfo.processInfo.systemUptime },
+            pasteboardChangeCount: { NSPasteboard.general.changeCount },
+            pasteboardHoldsFiles: {
+                NSPasteboard.general.canReadObject(forClasses: [NSURL.self],
+                                                   options: [.urlReadingFileURLsOnly: true])
+            },
+            isEditingText: { WindowsShortcutsTap.finderIsEditingText(pid: $0) },
+            after: { delay, block in
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated(block) }
+            },
+            frontmostPID: { NSWorkspace.shared.frontmostApplication?.processIdentifier },
+            icon: { NSRunningApplication(processIdentifier: $0)?.icon },
+            postQuitToSystem: {
+                // It carries Hone's pid, so neither Key Swap nor this tap touches it; the app
+                // decides what ⌘Q does (the Finder ignores it, others may ask to save first).
+                let source = CGEventSource(stateID: .combinedSessionState)
+                for keyDown in [true, false] {
+                    let event = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(Rules.keyQ), keyDown: keyDown)
+                    event?.flags = .maskCommand
+                    event?.post(tap: .cghidEventTap)
+                }
+            })
+    }
+
     private let settings: WindowsShortcutsSettings
-    private let hud = QuitHoldHUD()
-    private let snapper = WindowSnapper()
+    private let fallback: SecureInputFallback
+    private let environment: Environment
+    private let hud: any QuitHoldDisplay
+    private let snapper: any WindowSnapping
     private let tint = VibeToolColor.windowsShortcuts
 
     private var tap: CFMachPort?
@@ -36,8 +82,13 @@ final class WindowsShortcutsTap {
     private var frontmostBundleID: String?
     private var frontmostPID: pid_t = 0
 
-    private var cutTracker = FinderCutTracker()
+    private var cutTracker = FinderCutTracker() {
+        // ⌘V is only a hotkey while there is a cut to paste.
+        didSet { if (oldValue.phase == .idle) != (cutTracker.phase == .idle) { fallback.setNeedsUpdate() } }
+    }
     private var quit = QuitHold()
+    /// The hold in progress came from a hotkey, so its release will too.
+    private var quitIsFromHotKey = false
     /// The app a hold started in; the quit is dropped if another one is in front
     /// by the time it fires.
     private var quitTargetPID: pid_t?
@@ -51,8 +102,14 @@ final class WindowsShortcutsTap {
     /// Same for mouse buttons: the up of a click whose down was swallowed.
     private var swallowedButtons: Set<Int64> = []
 
-    init(settings: WindowsShortcutsSettings) {
+    init(settings: WindowsShortcutsSettings, fallback: SecureInputFallback? = nil,
+         environment: Environment = .system, hud: (any QuitHoldDisplay)? = nil,
+         snapper: (any WindowSnapping)? = nil) {
         self.settings = settings
+        self.fallback = fallback ?? .shared
+        self.environment = environment
+        self.hud = hud ?? QuitHoldHUD()
+        self.snapper = snapper ?? WindowSnapper()
     }
 
     func start() {
@@ -117,14 +174,19 @@ final class WindowsShortcutsTap {
             let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
             let bundleID = app?.bundleIdentifier
             let pid = app?.processIdentifier ?? 0
-            MainActor.assumeIsolated {
-                self?.frontmostBundleID = bundleID
-                self?.frontmostPID = pid
-            }
+            MainActor.assumeIsolated { self?.frontmostChanged(bundleID: bundleID, pid: pid) }
         }
+        fallback.attach(shortcuts: self)
+    }
+
+    /// The app in front, as the observer reports it.
+    func frontmostChanged(bundleID: String?, pid: pid_t) {
+        frontmostBundleID = bundleID
+        frontmostPID = pid
     }
 
     private func uninstall() {
+        fallback.detach(shortcuts: self)
         if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
         if let source = runLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, .commonModes)
@@ -178,7 +240,12 @@ final class WindowsShortcutsTap {
             guard event.getIntegerValueField(.eventSourceUnixProcessID) == 0 else {
                 return Unmanaged.passUnretained(event)
             }
-            swallow = handleKey(proxy: proxy, type: type, event: event)
+            let code = event.getIntegerValueField(.keyboardEventKeycode)
+            let isDown = type == .keyDown
+            swallow = handleKey(code: code, isDown: isDown,
+                                isRepeat: isDown && event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
+                                flags: event.flags, via: .tap(proxy))
+            if swallow, isDown { fallback.tapHandled(code: code) }
         case .flagsChanged:
             if event.getIntegerValueField(.eventSourceUnixProcessID) == 0 {
                 handleModifiers(event.flags)
@@ -194,13 +261,11 @@ final class WindowsShortcutsTap {
         return swallow ? nil : Unmanaged.passUnretained(event)
     }
 
-    /// Returns `true` to swallow the event.
-    private func handleKey(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent) -> Bool {
-        let code = event.getIntegerValueField(.keyboardEventKeycode)
-        let isDown = type == .keyDown
-        let isRepeat = isDown && event.getIntegerValueField(.keyboardEventAutorepeat) != 0
-        let flags = event.flags
-        let now = ProcessInfo.processInfo.systemUptime
+    /// One key event, from the tap or from a hotkey. Returns `true` when it was ours, so the
+    /// app must not get it; `outlet` is where what it becomes is sent.
+    private func handleKey(code: Int64, isDown: Bool, isRepeat: Bool, flags: CGEventFlags,
+                           via outlet: KeyOutlet, isHotKey: Bool = false) -> Bool {
+        let now = environment.now()
 
         // A key whose press was swallowed: its repeats and its release go too.
         // A fresh press means the release was missed, so it is handled as new.
@@ -218,7 +283,7 @@ final class WindowsShortcutsTap {
         }
 
         if settings.holdToQuit, code == Rules.keyQ {
-            return handleQuitKey(isDown: isDown, isRepeat: isRepeat, flags: flags, now: now)
+            return handleQuitKey(isDown: isDown, isRepeat: isRepeat, flags: flags, now: now, isHotKey: isHotKey)
         }
 
         // ⌥ + arrows snap the focused window. Before the Finder guard below: they
@@ -235,8 +300,8 @@ final class WindowsShortcutsTap {
         guard isDown, !isRepeat, frontmostBundleID == Rules.finderBundleID else { return false }
 
         if settings.finderCutPaste, Rules.isPlainCommand(flags) {
-            if code == Rules.keyX { return handleFinderCut(proxy: proxy, now: now) }
-            if code == Rules.keyV { return handleFinderPaste(proxy: proxy, now: now) }
+            if code == Rules.keyX { return handleFinderCut(via: outlet, now: now) }
+            if code == Rules.keyV { return handleFinderPaste(via: outlet, now: now) }
         }
 
         // With nothing selected Return does nothing in the Finder, just like F2 on
@@ -244,8 +309,8 @@ final class WindowsShortcutsTap {
         // without fn is the brightness key — a system event, not a keyDown — and
         // never gets here; that is expected.
         if settings.f2Rename, code == Rules.keyF2, Rules.hasNoModifiers(flags) {
-            guard !finderIsEditingText() else { return false }
-            post(key: Rules.keyReturn, flags: [], proxy: proxy)
+            guard !environment.isEditingText(frontmostPID) else { return false }
+            outlet.press(Rules.keyReturn, [])
             swallowedKeys.insert(code)
             return true
         }
@@ -257,45 +322,42 @@ final class WindowsShortcutsTap {
 
     /// ⌘X becomes ⌘C; the next ⌘V becomes "move here" if the pasteboard still
     /// holds what that ⌘C put there.
-    private func handleFinderCut(proxy: CGEventTapProxy, now: TimeInterval) -> Bool {
-        guard !finderIsEditingText() else { return false }
+    private func handleFinderCut(via outlet: KeyOutlet, now: TimeInterval) -> Bool {
+        guard !environment.isEditingText(frontmostPID) else { return false }
 
-        cutTracker.cut(changeCount: NSPasteboard.general.changeCount, at: now)
-        post(key: Rules.keyC, flags: .maskCommand, proxy: proxy)
+        cutTracker.cut(changeCount: environment.pasteboardChangeCount(), at: now)
+        outlet.press(Rules.keyC, .maskCommand)
         swallowedKeys.insert(Rules.keyX)
 
         // Settle the cut early, so a paste long after doesn't depend on timing it.
         for delay in [0.3, FinderCutTracker.copyWindow + 0.05] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                MainActor.assumeIsolated { self?.settleCut() }
-            }
+            environment.after(delay) { [weak self] in self?.settleCut() }
         }
         return true
     }
 
     private func settleCut() {
-        cutTracker.observe(changeCount: NSPasteboard.general.changeCount,
-                           at: ProcessInfo.processInfo.systemUptime)
+        cutTracker.observe(changeCount: environment.pasteboardChangeCount(), at: environment.now())
     }
 
-    private func handleFinderPaste(proxy: CGEventTapProxy, now: TimeInterval) -> Bool {
+    private func handleFinderPaste(via outlet: KeyOutlet, now: TimeInterval) -> Bool {
         // Nothing cut: an ordinary paste, and no Accessibility call spent on it.
         guard cutTracker.phase != .idle,
-              NSPasteboard.general.canReadObject(forClasses: [NSURL.self],
-                                                 options: [.urlReadingFileURLsOnly: true]),
-              !finderIsEditingText(),
-              cutTracker.paste(changeCount: NSPasteboard.general.changeCount, at: now)
+              environment.pasteboardHoldsFiles(),
+              !environment.isEditingText(frontmostPID),
+              cutTracker.paste(changeCount: environment.pasteboardChangeCount(), at: now)
         else { return false }
 
         // ⌘⌥V is the Finder's "Move Item Here".
-        post(key: Rules.keyV, flags: [.maskCommand, .maskAlternate], proxy: proxy)
+        outlet.press(Rules.keyV, [.maskCommand, .maskAlternate])
         swallowedKeys.insert(Rules.keyV)
         return true
     }
 
     // MARK: Hold ⌘Q
 
-    private func handleQuitKey(isDown: Bool, isRepeat: Bool, flags: CGEventFlags, now: TimeInterval) -> Bool {
+    private func handleQuitKey(isDown: Bool, isRepeat: Bool, flags: CGEventFlags, now: TimeInterval,
+                               isHotKey: Bool) -> Bool {
         if isDown {
             // A hold is on: every Q is part of it, whatever the modifiers.
             if quit.isActive {
@@ -307,6 +369,7 @@ final class WindowsShortcutsTap {
                   quit.press(isRepeat: isRepeat, at: now)
             else { return false }
 
+            quitIsFromHotKey = isHotKey
             beginQuitHold()
             swallowedKeys.insert(Rules.keyQ)
             return true
@@ -319,11 +382,8 @@ final class WindowsShortcutsTap {
 
     private func beginQuitHold() {
         quitTargetPID = frontmostPID
-        hud.show(icon: NSRunningApplication(processIdentifier: frontmostPID)?.icon,
-                 duration: QuitHold.duration, tint: tint)
-        DispatchQueue.main.asyncAfter(deadline: .now() + QuitHold.duration) { [weak self] in
-            MainActor.assumeIsolated { self?.checkQuitHold() }
-        }
+        hud.show(icon: environment.icon(frontmostPID), duration: QuitHold.duration, tint: tint)
+        environment.after(QuitHold.duration) { [weak self] in self?.checkQuitHold() }
     }
 
     /// ⌘ let go: the hold is off, fired or not — so a Q release that never arrived
@@ -336,23 +396,25 @@ final class WindowsShortcutsTap {
     }
 
     private func checkQuitHold() {
-        guard quit.shouldQuit(at: ProcessInfo.processInfo.systemUptime) else { return }
+        guard quit.shouldQuit(at: environment.now()) else { return }
         hud.hide()
 
         let target = quitTargetPID
         quitTargetPID = nil
         // The app in front changed while holding: don't quit a different one.
-        guard let target, NSWorkspace.shared.frontmostApplication?.processIdentifier == target else { return }
+        guard let target, environment.frontmostPID() == target else { return }
+        // Secure input came on during a hold the tap started: it would not have seen Q come
+        // up, so there is no telling whether it is still held.
+        if !quitIsFromHotKey, fallback.isSecureInputOn() { return }
 
-        // A fresh ⌘Q at the HID level, as Clippy pastes. It carries Hone's pid, so
-        // neither Key Swap nor this tap touches it; the app decides what ⌘Q does
-        // (the Finder ignores it, others may ask to save first).
-        let source = CGEventSource(stateID: .combinedSessionState)
-        for keyDown in [true, false] {
-            let event = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(Rules.keyQ), keyDown: keyDown)
-            event?.flags = .maskCommand
-            event?.post(tap: .cghidEventTap)
+        // ⌘Q is a hotkey of ours right now and a press at the HID level would set it off, so
+        // it goes straight to the app.
+        if fallback.isActive {
+            fallback.outlet(to: target).press(Rules.keyQ, .maskCommand)
+            return
         }
+
+        environment.postQuitToSystem()
     }
 
     // MARK: Mouse side buttons
@@ -364,8 +426,8 @@ final class WindowsShortcutsTap {
             guard settings.mouseButtons,
                   let direction = Rules.navigation(button: button, bundleID: frontmostBundleID)
             else { return false }
-            post(key: direction == .back ? Rules.keyLeftBracket : Rules.keyRightBracket,
-                 flags: .maskCommand, proxy: proxy)
+            KeyOutlet.tap(proxy).press(direction == .back ? Rules.keyLeftBracket : Rules.keyRightBracket,
+                                       .maskCommand)
             swallowedButtons.insert(button)
             return true
         }
@@ -401,28 +463,13 @@ final class WindowsShortcutsTap {
 
     // MARK: Helpers
 
-    /// Insert a key press (down and up) in place of the event being handled. Events
-    /// inserted with `tapPostEvent` skip this tap, so they are never rewritten twice.
-    /// The flags are explicit and the source private, so nothing held on the real
-    /// keyboard leaks into them.
-    private func post(key: Int64, flags: CGEventFlags, proxy: CGEventTapProxy) {
-        let source = CGEventSource(stateID: .privateState)
-        for keyDown in [true, false] {
-            guard let event = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(key), keyDown: keyDown) else {
-                continue
-            }
-            event.flags = flags
-            event.tapPostEvent(proxy)
-        }
-    }
-
     /// Whether the Finder's keyboard focus is in a field you type into (renaming a
     /// file, the search box, a Go to Folder sheet). Only asked for ⌘X, ⌘V and F2
     /// with the Finder in front — never per keystroke — and short on patience: if
     /// the Finder doesn't answer in time or the answer is unclear, assume it is
     /// editing and leave the key alone.
-    private func finderIsEditingText() -> Bool {
-        let app = AXUIElementCreateApplication(frontmostPID)
+    private nonisolated static func finderIsEditingText(pid: pid_t) -> Bool {
+        let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.2)
 
         var focused: CFTypeRef?
@@ -436,10 +483,32 @@ final class WindowsShortcutsTap {
 
         var role: CFTypeRef?
         switch AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) {
-        case .success: return Rules.isTextInput(role: role as? String)
+        case .success: return WindowShortcutRules.isTextInput(role: role as? String)
         case .noValue, .attributeUnsupported: return false
         default: return true
         }
+    }
+}
+
+// MARK: - Secure input
+
+extension WindowsShortcutsTap: SecureInputShortcutsClient {
+    var hotKeyState: SecureInputHotKeys.Shortcuts {
+        SecureInputHotKeys.Shortcuts(finderCutPaste: settings.finderCutPaste, f2Rename: settings.f2Rename,
+                                     holdToQuit: settings.holdToQuit, snapWindows: settings.snapWindows,
+                                     quitExceptions: settings.quitExceptions,
+                                     snapExceptions: settings.snapExceptions,
+                                     isCutting: cutTracker.phase != .idle)
+    }
+
+    /// Any ⌘V gets here, one Clippy posts included. That is fine: what Clippy pastes is not
+    /// what was cut, so it goes on to the Finder as the plain ⌘V it is.
+    func hotKeyPressed(code: Int64, flags: CGEventFlags, via outlet: KeyOutlet) -> Bool {
+        handleKey(code: code, isDown: true, isRepeat: false, flags: flags, via: outlet, isHotKey: true)
+    }
+
+    func hotKeyReleased(code: Int64) {
+        _ = handleKey(code: code, isDown: false, isRepeat: false, flags: [], via: KeyOutlet { _, _ in }, isHotKey: true)
     }
 }
 

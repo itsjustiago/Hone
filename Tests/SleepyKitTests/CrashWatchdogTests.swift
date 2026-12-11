@@ -246,6 +246,41 @@ final class CrashWatchdogTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path), "host vivo: o comando não pode correr")
     }
 
+    // MARK: - Outro vigia (marker e argumentos próprios)
+
+    func testArgumentsTakeAMarkerAndExtrasAfterTheHostPID() {
+        XCTAssertEqual(CrashWatchdog.arguments(script: "s", hostPID: 7, marker: "m", extraArguments: ["a", "b c"]),
+                       ["/bin/sh", "-c", "s", "m", "7", "a", "b c"])
+        XCTAssertEqual(CrashWatchdog.arguments(script: "s", hostPID: 7), ["/bin/sh", "-c", "s", "sleepy-watchdog", "7"],
+                       "por omissão é o do Sleepy")
+    }
+
+    /// Um vigia com marker próprio só é reconhecido, e só é terminado, por esse marker:
+    /// o do Sleepy não lhe toca, nem ele ao do Sleepy.
+    func testAWatchdogWithItsOwnMarkerIsOnlyTouchedByThatMarker() throws {
+        let host = Process()
+        host.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        host.arguments = ["30"]
+        try host.run()
+        defer { if host.isRunning { host.terminate() } }
+
+        let marker = "test-own-marker-\(UUID().uuidString)"
+        let script = "while kill -0 \"$1\" 2>/dev/null; do sleep 1; done; exit 0"
+        let pid = try XCTUnwrap(CrashWatchdog.spawn(script: script, hostPID: host.processIdentifier,
+                                                    marker: marker, extraArguments: ["extra"]))
+        defer { CrashWatchdog.terminate(pid: pid, marker: marker) }
+
+        XCTAssertTrue(CrashWatchdog.isWatchdog(pid: pid, marker: marker))
+        XCTAssertFalse(CrashWatchdog.isWatchdog(pid: pid), "não é o do Sleepy")
+        CrashWatchdog.terminate(pid: pid)
+        Thread.sleep(forTimeInterval: 0.2)
+        XCTAssertEqual(kill(pid, 0), 0, "o terminate do Sleepy deixa-o em paz")
+
+        CrashWatchdog.terminate(pid: pid, marker: marker)
+        let gone = waitAwake(1, poll: 0.05) { kill(-pid, 0) == -1 && errno == ESRCH }
+        XCTAssertTrue(gone)
+    }
+
     // MARK: - Terminar
 
     /// `terminate` mata o grupo (o `sh` e o `sleep 2` do ciclo), não só o `sh`.

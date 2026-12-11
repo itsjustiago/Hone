@@ -33,6 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // A leftover from the quit that led here (or from a build.sh run while
         // Hone wasn't open) must not turn the next ordinary quit into a relaunch.
         _ = RelaunchFlag.consume()
+        TerminationSignals.install()
         // Run loop is live now — safe to install event taps for enabled modules.
         manager.activate()
         setupStatusItem()

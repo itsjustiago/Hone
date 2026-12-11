@@ -342,7 +342,8 @@ tracks the *physical* key sees Control go down while the flags say Command.
 
 Mouse events are deliberately **not** tapped: on macOS ⌃+click is the right-click,
 and swapping the modifier there would turn every ⌘+click into a context menu. The
-event is always passed on — the tool rewrites keys, it never swallows them.
+event is always passed on — the tool rewrites keys, it never swallows them. (Under
+secure input the mapping swaps them too, so for that time a tap crosses theirs back.)
 
 Only *hardware* key presses are swapped. An event posted by another process — a
 clipboard manager firing ⌘V, a launcher replaying a shortcut, a text expander —
@@ -364,16 +365,18 @@ An optional per-app exception list passes events through untouched for the apps 
 it. The frontmost bundle id is cached and refreshed from a
 `didActivateApplicationNotification` observer rather than asked per keystroke —
 that IPC round-trip inside the callback is enough for the OS to kill the tap by
-timeout. In password fields with *secure input* macOS blocks every tap, so the
-swap is suspended there by the system itself.
+timeout. While an app holds *secure input* (a password field, or an app that forgot to
+let go of it) no tap gets key presses, and the swap moves into the HID mapping: see
+[below](#how-the-keyboard-tools-work-under-secure-input).
 
 ### How the Key Remap tool works
 
 Unlike Key Swap, this is **not** an event tap. `KeyRemapEngine` writes the system's
-`UserKeyMapping` property through a public `IOHIDEventSystemClient` — the same list
-`hidutil property --set` and System Settings' Modifier Keys write. Each entry is a
-source and a destination HID usage (`page << 32 | usage`: the Fn / 🌐 key is usage 3
-on Apple's vendor page 0xFF, the modifiers and every other key live on page 7).
+`UserKeyMapping` property (through `HIDKeyMapping`, its one owner) with a public
+`IOHIDEventSystemClient` — the same list `hidutil property --set` and System Settings'
+Modifier Keys write. Each entry is a source and a destination HID usage
+(`page << 32 | usage`: the Fn / 🌐 key is usage 3 on Apple's vendor page 0xFF, the
+modifiers and every other key live on page 7).
 The remap happens before an event exists, so a remapped Fn is wholly the new key
 (Fn as ⌃ + arrows is ⌃ + arrows; an event tap would already get Home/End), every app and
 password field sees the new key, and nothing reads the keyboard — no Accessibility
@@ -397,6 +400,65 @@ keyboard service appears (`IOServiceAddMatchingNotification`, ~1 s after the las
 
 Key Swap is an event tap, so it runs *after* the HID mapping: with both on, Fn → ⌃
 reaches the apps as ⌘. The pane says so when a destination is ⌃ or ⌘ and Key Swap is on.
+
+### How the keyboard tools work under secure input
+
+While any app holds secure input (`IsSecureEventInputEnabled()`), macOS gives event taps
+no key presses, only modifier changes. Key Swap, Alt-Tab and Windows Shortcuts would stop,
+sometimes for hours. `SecureInputFallback` looks at that switch four times a second while
+one of the three is running and, for as long as it is on, stands in for the taps without
+reading the keyboard:
+
+- **⌘ ⇄ ⌃ goes into the HID mapping.** The mapping sends each key once and doesn't chain,
+  so `HIDKeyMapping` works the swap into whatever is there (Key Remap's Fn → ⌃ becomes
+  Fn → ⌘) and shows everybody else the mapping without it. It only changes with every
+  modifier up: one that is down would come up as the other and stay stuck. Meanwhile Key
+  Swap's tap lets keys through, and a second one crosses the modifiers of *mouse* events
+  back, so ⌃+click is still the right-click.
+- **The shortcuts become system hotkeys** (`RegisterEventHotKey`), registered only while
+  they mean something: the Finder ones with the Finder in front, ⌘V only with a cut
+  waiting, the arrows and Esc only with the switcher open. `SecureInputHotKeys.wanted` is
+  the pure function that says which. A key that turns out not to be ours is handed to the
+  app with `postToPid`, which passes no hotkey on the way, and so is a held ⌘Q that fires
+  (to the app in front, never to the system, where it would set off our own hotkey).
+- **The system's own hotkeys on the same keys are turned off in SkyLight**, because they
+  win over ours: ⌘Tab and ⌘⇧Tab (the Dock's switcher) while one of ours sits on them (Alt-Tab on
+  ⌘, or the swap making the key marked ⌃ come as ⌘), and, with the switcher open, ⌃ + arrows (Spaces, Mission
+  Control, App Exposé: 79-82, 32-35) so the arrows move through the list. An arrow one is
+  only touched if it is still on its stock combination (read with
+  `CGSGetSymbolicHotKeyValue`) and was on; one the user moved or turned off is left alone
+  (here Mission Control and App Exposé are on F9 and F10). A switch that refuses to go
+  off doesn't stop the rest from being registered.
+- **With the list open, Q, W, H and M are taken** on the switcher's modifier, so they don't
+  quit, close, hide or minimize the app behind it (in the tap they go nowhere).
+- **⌃Tab in apps that only pick when ⌃ comes up** (VS Code, JetBrains): the Tab Hone
+  sends has no ⌃ going down before it, so one is sent (`flagsChanged`, once per
+  sequence) and let go with the ⌘ of the event, or by the next look, the end of the block,
+  a change of app in front or Hone quitting.
+- **Smooth scrolling** crosses the modifiers of the events it re-posts while the swap is in
+  the mapping, so ⌃ + scroll still zooms.
+- **Clippy's panel** gives the focus back to the app it came from when it is closed with
+  Esc or its shortcut, since it has to activate Hone to take keys under secure input.
+
+What is changed in the system is written down first and put back when the block ends, when
+the tool or Hone stops, and on the next launch after a crash (`keySwap.hidBase`,
+`secureInput.symbolicHotKeysOff`).
+
+**If Hone dies in the middle of a block** (Force Quit, a crash, SIGKILL) it can't put
+anything back, and the keyboard would stay crossed. So while there is something out of
+place (a block, the swap in the mapping, a system hotkey off) a small detached `sh`
+(`SecureInputWatchdog`, on the Sleepy watchdog) waits for Hone's PID to go and opens the app
+again, whose launch runs the restore above. It opens nothing if a Hone of the same user
+is already running, and not twice within 60 s. It is stopped when Hone quits normally
+(SIGTERM and SIGINT now quit it normally too). It only exists when Hone runs from a `.app`.
+
+Limits:
+- With the swap on and Alt-Tab *not* on ⌘, the two Tabs are crossed during a block, and a
+  held ⌃Tab doesn't repeat.
+- With Alt-Tab off, or on another modifier, the Dock's own switcher is the one on ⌘Tab and
+  Hone can't see it open during a block: a Q there starts the "hold to quit" of the app in
+  front instead of quitting the one picked in the list.
+- Keys Hone hands on go to the app in front, not to a floating panel over it.
 
 ## Adding a new tool
 
