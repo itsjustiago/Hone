@@ -35,7 +35,7 @@ struct KeySwapSettingsView: View {
                 }
             }
 
-            Label("A troca vale para as teclas **esquerda e direita**, nos dois sentidos. O **Tab nunca é trocado**: ⌘Tab continua a ser o alternador de apps (o Alt-Tab) e ⌃Tab continua a mudar de separador, como no Windows. O rato não é tocado: **⌃+clique continua a ser o clique-direito** do macOS. Em campos de palavra-passe com *secure input* o macOS bloqueia qualquer app de ler o teclado, por isso a troca fica suspensa enquanto lá escreves.",
+            Label("A troca vale para as teclas **esquerda e direita**, nos dois sentidos. O **Tab nunca é trocado**: ⌘Tab continua a ser o alternador de apps (o Alt-Tab) e ⌃Tab continua a mudar de separador, como no Windows. O rato não é tocado: **⌃+clique continua a ser o clique-direito** do macOS. A troca **continua a valer** quando uma app bloqueia a leitura do teclado (*secure input*), como nos campos de palavra-passe. Só nessa altura o Tab também é trocado, a não ser que o Alt-Tab Visual use a ⌘.",
                   systemImage: "info.circle")
                 .font(.caption)
                 .foregroundStyle(.secondary)

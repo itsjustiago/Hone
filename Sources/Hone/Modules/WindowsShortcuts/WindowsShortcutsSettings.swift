@@ -5,7 +5,7 @@ import Foundation
 @MainActor
 @Observable
 final class WindowsShortcutsSettings {
-    private let d = UserDefaults.standard
+    private let d: UserDefaults
 
     /// Told after any of the six switches changes, so a running tap rebuilds the
     /// events it listens to (all six off means no tap at all).
@@ -46,8 +46,8 @@ final class WindowsShortcutsSettings {
         didSet { d.set(snapExceptions, forKey: "windowsShortcuts.snapExceptions") }
     }
 
-    init() {
-        let d = UserDefaults.standard
+    init(defaults d: UserDefaults = .standard) {
+        self.d = d
         func flag(_ key: String, default value: Bool = true) -> Bool { d.object(forKey: key) as? Bool ?? value }
         finderCutPaste = flag("windowsShortcuts.finderCutPaste")
         f2Rename = flag("windowsShortcuts.f2Rename")

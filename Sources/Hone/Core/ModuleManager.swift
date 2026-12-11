@@ -15,10 +15,14 @@ final class ModuleManager {
 
     private let permissions = Permissions.shared
     private let legacyApps = LegacyApps.shared
+    private let secureInput = SecureInputFallback.shared
     /// The "old apps are still open" alert shows at most once per launch.
     private var didShowLegacyAlert = false
 
     init() {
+        // First of all: Key Remap reads and cleans the key mapping as soon as it is built, and
+        // must not find a swap that a crash left there.
+        secureInput.recover()
         registerModules()
         observePermissionChanges()
     }
@@ -176,6 +180,8 @@ final class ModuleManager {
     /// `keepingToolState` is for a relaunch (rebuild/update): embedded tools
     /// leave their state armed for the next launch instead of tearing it down.
     func stopAll(keepingToolState: Bool = false) {
+        // Before the tools: the key mapping and the system's ⌘Tab go back whatever they do.
+        secureInput.shutDown()
         for module in modules {
             if keepingToolState, let tool = module as? any MenuBarTool {
                 tool.stopKeepingState()

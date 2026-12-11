@@ -2,11 +2,18 @@ import AppKit
 import SwiftUI
 import HoneDesign
 
+/// What the tap needs of the card, so tests can have one that opens nothing.
+@MainActor
+protocol QuitHoldDisplay: AnyObject {
+    func show(icon: NSImage?, duration: TimeInterval, tint: Color)
+    func hide()
+}
+
 /// The small "hold to quit" card shown while ⌘Q is down: the app's icon and a bar
 /// that fills over the hold. It must never become the key window — the ⌘Q that
 /// follows goes to whatever is key, and if that were this panel it would quit Hone.
 @MainActor
-final class QuitHoldHUD {
+final class QuitHoldHUD: QuitHoldDisplay {
     private var panel: NSPanel?
 
     func show(icon: NSImage?, duration: TimeInterval, tint: Color) {

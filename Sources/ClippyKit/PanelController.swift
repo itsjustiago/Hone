@@ -131,6 +131,9 @@ final class PanelController: NSObject, NSWindowDelegate {
     private var previousApp: NSRunningApplication?
     /// True while the panel is up without ever having taken focus.
     private var keptFocus = false
+    /// Secure input stopped the key tap, so the panel took focus by activating Clippy, and
+    /// closing it must hand the focus back or the keys go to an app with no window.
+    private var tookFocusUnderSecureInput = false
 
     init(store: HistoryStore, collections: CollectionStore, clipboard: ClipboardManager) {
         self.store = store
@@ -142,7 +145,7 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     var isVisible: Bool { panel?.isVisible ?? false }
 
-    func toggle() { isVisible ? hide() : show() }
+    func toggle() { isVisible ? hide(returningFocus: true) : show() }
 
     func show() {
         if panel == nil { build() }
@@ -164,20 +167,28 @@ final class PanelController: NSObject, NSWindowDelegate {
         // in place of the key window we deliberately don't become.
         if PanelController.preserveFocus, startKeyTap() {
             keptFocus = true
+            tookFocusUnderSecureInput = false
             watchOutsideClicks()
             panel.orderFrontRegardless()
         } else {
             keptFocus = false
+            tookFocusUnderSecureInput = IsSecureEventInputEnabled()
             NSApp.activate(ignoringOtherApps: true)
             panel.makeKeyAndOrderFront(nil)
         }
     }
 
-    func hide() {
+    /// `returningFocus`: closed from the keyboard (Esc, the shortcut), so under secure input
+    /// the app that had the focus gets it back. A click somewhere else already chose where
+    /// the focus goes.
+    func hide(returningFocus: Bool = false) {
         removeMonitor()
         stopWatchingOutsideClicks()
         keyTap.stop()
         panel?.orderOut(nil)
+        let handBack = returningFocus && tookFocusUnderSecureInput && !keptFocus && NSApp.isActive
+        tookFocusUnderSecureInput = false
+        if handBack { previousApp?.activate() }
     }
 
     // MARK: - Building
@@ -519,7 +530,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         let origin = vm.keyboardOrigin
         switch action {
         case .dismiss:
-            hide()
+            hide(returningFocus: true)
         case .down:
             if !items.isEmpty { vm.selectedIndex = min(vm.selectedIndex + 1, items.count - 1) }
         case .up:

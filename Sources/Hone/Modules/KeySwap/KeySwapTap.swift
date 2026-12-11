@@ -13,12 +13,21 @@ import CoreGraphics
 /// Only keyboard events are tapped. Mouse events are deliberately left out: on
 /// macOS ⌃+click *is* the right-click, and swapping the modifier there would turn
 /// every ⌘+click (open link in a new tab, multi-select…) into a context menu.
+///
+/// While an app holds secure input no key press gets here, and `SecureInputFallback`
+/// puts the swap in the HID mapping instead. Keyboard events then come swapped already,
+/// so this tap lets them through, and mouse events come swapped too, which they never
+/// should: for that time only, a second tap crosses theirs back.
 @MainActor
 final class KeySwapTap {
     private let settings: KeySwapSettings
+    private let fallback: SecureInputFallback
 
     private var tap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    /// Only there while the swap is in the HID mapping.
+    private var mouseTap: CFMachPort?
+    private var mouseRunLoopSource: CFRunLoopSource?
     private var activationObserver: NSObjectProtocol?
 
     /// Bundle id of the frontmost app, kept up to date by the activation observer.
@@ -37,7 +46,7 @@ final class KeySwapTap {
     // the generic maskCommand/maskControl, but a lot of apps (Chrome, Electron,
     // games) read these left/right bits straight off the event, so they have to be
     // swapped too or the app sees a modifier that was never pressed.
-    private static let deviceLeftControl: UInt64 = 0x0000_0001  // NX_DEVICELCTLKEYMASK
+    static let deviceLeftControl: UInt64 = 0x0000_0001  // NX_DEVICELCTLKEYMASK
     private static let deviceLeftCommand: UInt64 = 0x0000_0008  // NX_DEVICELCMDKEYMASK
     private static let deviceRightControl: UInt64 = 0x0000_2000 // NX_DEVICERCTLKEYMASK
     private static let deviceRightCommand: UInt64 = 0x0000_0010 // NX_DEVICERCMDKEYMASK
@@ -53,8 +62,9 @@ final class KeySwapTap {
     private static let keyCodeRightControl: Int64 = 0x3E // kVK_RightControl
     private static let keyCodeTab: Int64 = 0x30          // kVK_Tab
 
-    init(settings: KeySwapSettings) {
+    init(settings: KeySwapSettings, fallback: SecureInputFallback? = nil) {
         self.settings = settings
+        self.fallback = fallback ?? .shared
     }
 
     /// Creates and enables the event tap. Returns `false` if the OS refused
@@ -100,11 +110,14 @@ final class KeySwapTap {
             }
         }
 
+        fallback.attach(keySwap: self)
         return true
     }
 
     func stop() {
         guard isRunning else { return }
+        fallback.detach(keySwap: self)
+        stopMouseTap()
         if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
         if let source = runLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, .commonModes)
@@ -128,6 +141,10 @@ final class KeySwapTap {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return Unmanaged.passUnretained(event)
         }
+
+        // The HID mapping is doing the swap: events come swapped from there. Still so for
+        // a moment after the block ends, until the mapping is back.
+        if fallback.isSwappedInHID { return Unmanaged.passUnretained(event) }
 
         // Only real key presses are swapped. An event posted by another process —
         // a clipboard manager firing ⌘V, a launcher replaying a shortcut, a text
@@ -224,7 +241,7 @@ final class KeySwapTap {
     /// Cross the ⌘ and ⌃ bits — generic and device-dependent. Every bit is read
     /// from the original value first: rewriting in place would swap one pair and
     /// then swap it straight back.
-    private static func swappedFlags(_ flags: CGEventFlags) -> CGEventFlags {
+    static func swappedFlags(_ flags: CGEventFlags) -> CGEventFlags {
         let raw = flags.rawValue
         let command = raw & CGEventFlags.maskCommand.rawValue
         let control = raw & CGEventFlags.maskControl.rawValue
@@ -255,6 +272,76 @@ final class KeySwapTap {
         default: return nil
         }
     }
+}
+
+// MARK: - Secure input
+
+extension KeySwapTap: SecureInputKeySwapClient {
+    func isExcluded(bundleID: String?) -> Bool {
+        bundleID.map(settings.isExcluded) ?? false
+    }
+
+    func hidSwapChanged() {
+        heldForTab = nil // every modifier is up when the mapping changes
+        fallback.isSwappedInHID ? startMouseTap() : stopMouseTap()
+    }
+
+    /// Crosses back the modifiers of clicks, drags and scrolls: ⌃ + click is the right click
+    /// and has to stay one. Head insert, so the other taps of Hone's see the mouse as ever.
+    private func startMouseTap() {
+        guard mouseTap == nil else { return }
+        let types: [CGEventType] = [
+            .leftMouseDown, .leftMouseUp, .leftMouseDragged,
+            .rightMouseDown, .rightMouseUp, .rightMouseDragged,
+            .otherMouseDown, .otherMouseUp, .otherMouseDragged,
+            .scrollWheel,
+        ]
+        guard let port = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: types.reduce(0) { $0 | (1 << $1.rawValue) },
+            callback: keySwapMouseTapCallback,
+            userInfo: Unmanaged.passUnretained(self).toOpaque()
+        ) else { return }
+
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: port, enable: true)
+        mouseTap = port
+        mouseRunLoopSource = source
+    }
+
+    private func stopMouseTap() {
+        guard let port = mouseTap else { return }
+        CGEvent.tapEnable(tap: port, enable: false)
+        if let source = mouseRunLoopSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
+        CFMachPortInvalidate(port)
+        mouseTap = nil
+        mouseRunLoopSource = nil
+    }
+
+    fileprivate func handleMouse(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let mouseTap { CGEvent.tapEnable(tap: mouseTap, enable: true) }
+        } else if event.getIntegerValueField(.eventSourceUnixProcessID) == 0 {
+            // Hardware only, as with the keys: a click an app made up has the flags it wants.
+            event.flags = Self.swappedFlags(event.flags)
+        }
+        return Unmanaged.passUnretained(event)
+    }
+}
+
+/// The mouse tap's callback, on the main run loop like the keyboard one's.
+private func keySwapMouseTapCallback(
+    proxy: CGEventTapProxy,
+    type: CGEventType,
+    event: CGEvent,
+    userInfo: UnsafeMutableRawPointer?
+) -> Unmanaged<CGEvent>? {
+    guard let userInfo else { return Unmanaged.passUnretained(event) }
+    let tap = Unmanaged<KeySwapTap>.fromOpaque(userInfo).takeUnretainedValue()
+    return MainActor.assumeIsolated { tap.handleMouse(type: type, event: event) }
 }
 
 /// C-compatible tap callback. Runs on the main run loop (where the source was

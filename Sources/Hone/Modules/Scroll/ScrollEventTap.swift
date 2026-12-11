@@ -132,8 +132,14 @@ final class ScrollEventTap {
 }
 
 /// Posts synthetic, continuous pixel-scroll events (used by the animator).
+@MainActor
 enum ScrollEventFactory {
-    static func postPixelScroll(x: Double, y: Double) {
+    /// With ⌘ ⇄ ⌃ in the HID mapping (a secure input block) the modifiers on a new event come
+    /// crossed, and the Key Swap mouse tap puts them right for hardware events only (pid 0);
+    /// these carry Hone's pid, so they get the same here. Anything else is left alone.
+    /// `flags`: the modifiers to start from, the system's own (what a new event takes) when `nil`.
+    static func makePixelScroll(x: Double, y: Double, swappedInHID: Bool,
+                                flags base: CGEventFlags? = nil) -> CGEvent? {
         guard let event = CGEvent(
             scrollWheelEvent2Source: nil,
             units: .pixel,
@@ -141,10 +147,17 @@ enum ScrollEventFactory {
             wheel1: Int32(clamping: Int(y.rounded())),
             wheel2: Int32(clamping: Int(x.rounded())),
             wheel3: 0
-        ) else { return }
+        ) else { return nil }
         // Mark continuous so our own tap ignores it (avoids a feedback loop).
         event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
-        event.post(tap: .cgSessionEventTap)
+        if let base { event.flags = base }
+        if swappedInHID { event.flags = KeySwapTap.swappedFlags(event.flags) }
+        return event
+    }
+
+    static func postPixelScroll(x: Double, y: Double) {
+        makePixelScroll(x: x, y: y, swappedInHID: SecureInputFallback.shared.isSwappedInHID)?
+            .post(tap: .cgSessionEventTap)
     }
 }
 

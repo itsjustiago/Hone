@@ -2,6 +2,14 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 
+/// What the tap needs of the snapper, so tests can have one that moves no window.
+@MainActor
+protocol WindowSnapping: AnyObject {
+    func reset()
+    func snapFocusedWindow(_ key: WindowSnap.Key, pid: pid_t) -> Bool
+    func handleGreenButtonClick(at point: CGPoint, option: Bool) -> Bool
+}
+
 /// Moves other apps' windows for Windows Shortcuts: ⌥ + arrows to snap, and the
 /// green button to maximize. This is the part that talks to the screens and to the
 /// Accessibility API; what to do is decided in `WindowSnap`.
@@ -12,7 +20,7 @@ import CoreGraphics
 /// resizing and minimizing — slower, and the app on the other end may take its time
 /// — run a turn later on the main queue.
 @MainActor
-final class WindowSnapper {
+final class WindowSnapper: WindowSnapping {
     private struct Entry {
         let window: AXUIElement
         var record: WindowSnap.Record

@@ -24,6 +24,7 @@ enum WindowShortcutRules {
     static let keyRightArrow: Int64 = 0x7C
     static let keyDownArrow: Int64 = 0x7D
     static let keyUpArrow: Int64 = 0x7E
+    static let arrowKeys = [keyLeftArrow, keyRightArrow, keyDownArrow, keyUpArrow]
 
     static let finderBundleID = "com.apple.finder"
 

@@ -13,7 +13,11 @@ import Foundation
 ///
 /// A linha de comandos do watchdog **não pode** conter `Hone.app/Contents/MacOS/Hone`:
 /// o `build.sh` faz `pkill -f` com esse padrão e levava o watchdog atrás.
-enum CrashWatchdog {
+///
+/// O mecanismo (lançar destacado, apanhar o filho, parar só o nosso confirmado pelo
+/// marker) também serve outros vigias do Hone: `spawn` e `terminate` aceitam o marker
+/// e argumentos extra; os valores por omissão são os do Sleepy.
+public enum CrashWatchdog {
     /// Segundos de espera depois de o Hone morrer. Chega para um relançamento.
     static let grace = 45
     /// Processos que, a correr, assumem o assunto (nomes exatos, para `pgrep -x`).
@@ -96,9 +100,10 @@ enum CrashWatchdog {
         """
     }
 
-    /// Argv completo do processo: `$0` = marker, `$1` = PID do Hone.
-    static func arguments(script: String, hostPID: pid_t) -> [String] {
-        ["/bin/sh", "-c", script, marker, String(hostPID)]
+    /// Argv completo do processo: `$0` = marker, `$1` = PID do Hone, `$2…` = `extraArguments`.
+    static func arguments(script: String, hostPID: pid_t, marker: String = CrashWatchdog.marker,
+                          extraArguments: [String] = []) -> [String] {
+        ["/bin/sh", "-c", script, marker, String(hostPID)] + extraArguments
     }
 
     // MARK: - Ligar e desligar
@@ -126,8 +131,8 @@ enum CrashWatchdog {
     /// SIGTERM ao grupo do watchdog, não só ao `sh`: ele é líder da própria sessão
     /// (`POSIX_SPAWN_SETSID`, logo pgid == pid) e o `sleep 2` do ciclo é filho dele —
     /// só ao `sh` ficava órfão uns segundos. Confirma sempre que é o nosso.
-    static func terminate(pid: pid_t) {
-        guard pid > 1, pid != getpid(), isWatchdog(pid: pid) else { return }
+    public static func terminate(pid: pid_t, marker: String? = nil) {
+        guard pid > 1, pid != getpid(), isWatchdog(pid: pid, marker: marker ?? Self.marker) else { return }
         // Se por alguma razão não é líder de grupo, nunca se mata um grupo alheio.
         kill(getpgid(pid) == pid ? -pid : pid, SIGTERM)
     }
@@ -137,7 +142,9 @@ enum CrashWatchdog {
     /// `posix_spawn` destacado: sessão nova, fds todos fechados, 0/1/2 em /dev/null.
     /// Devolve o PID, ou nil se falhou. É filho deste processo: um reaper apanha-o
     /// quando acabar, para não deixar zombie.
-    static func spawn(script: String, hostPID: pid_t) -> pid_t? {
+    public static func spawn(script: String, hostPID: pid_t, marker: String? = nil,
+                             extraArguments: [String] = []) -> pid_t? {
+        let marker = marker ?? Self.marker
         var attr: posix_spawnattr_t?
         guard posix_spawnattr_init(&attr) == 0 else { return nil }
         defer { posix_spawnattr_destroy(&attr) }
@@ -152,7 +159,9 @@ enum CrashWatchdog {
             guard posix_spawn_file_actions_addopen(&actions, fd, "/dev/null", mode, 0) == 0 else { return nil }
         }
 
-        var argv: [UnsafeMutablePointer<CChar>?] = arguments(script: script, hostPID: hostPID).map { strdup($0) }
+        var argv: [UnsafeMutablePointer<CChar>?] = arguments(
+            script: script, hostPID: hostPID, marker: marker, extraArguments: extraArguments
+        ).map { strdup($0) }
         argv.append(nil)
         // Ambiente mínimo e determinístico: nada herdado do Hone.
         var envp: [UnsafeMutablePointer<CChar>?] = [strdup("PATH=/usr/bin:/bin:/usr/sbin:/sbin"), nil]
@@ -183,7 +192,7 @@ enum CrashWatchdog {
 
     /// O `pid` é um `sh` lançado por nós? Lê os argumentos via `KERN_PROCARGS2` e
     /// procura o marker — um PID reutilizado por outro programa não bate.
-    static func isWatchdog(pid: pid_t) -> Bool {
+    static func isWatchdog(pid: pid_t, marker: String = CrashWatchdog.marker) -> Bool {
         guard let buffer = processArguments(pid: pid) else { return false }
         let argv = parseProcArgs(buffer)
         return argv.first.map { $0.hasSuffix("sh") } == true && argv.dropFirst().contains(marker)
