@@ -34,6 +34,7 @@ final class WindowsShortcutsModule: HoneModule {
         let settings = WindowsShortcutsSettings()
         let tap = WindowsShortcutsTap(settings: settings)
         settings.onChange = { [weak tap] in tap?.settingsChanged() }
+        settings.onExceptionsChange = { [weak tap] in tap?.exceptionsChanged() }
         self.settings = settings
         self.tap = tap
         isEnabled = ModuleDefaults.isEnabled("windowsShortcuts", default: false)

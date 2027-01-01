@@ -14,10 +14,10 @@ protocol WindowSnapping: AnyObject {
 /// green button to maximize. This is the part that talks to the screens and to the
 /// Accessibility API; what to do is decided in `WindowSnap`.
 ///
-/// The tap callback has to answer in a blink, so the work is split. Reading the
-/// window and deciding whether the key is ours happens inside the callback (a few
-/// AX reads under a short deadline), and that answer is the return value. Moving,
-/// resizing and minimizing — slower, and the app on the other end may take its time
+/// The key or the click is held until it is known whose it is, so the work is split.
+/// Reading the window and deciding whether the key is ours happens while the taps' thread
+/// waits (a few AX reads under a short deadline), and that answer is the return value.
+/// Moving, resizing and minimizing — slower, and the app on the other end may take its time
 /// — run a turn later on the main queue.
 @MainActor
 final class WindowSnapper: WindowSnapping {
@@ -32,7 +32,7 @@ final class WindowSnapper: WindowSnapping {
     private var entries: [Entry] = []
     private static let capacity = 32
 
-    private let ownPID = ProcessInfo.processInfo.processIdentifier
+    private nonisolated static let ownPID = ProcessInfo.processInfo.processIdentifier
 
     /// Forget every window (the module was turned off).
     func reset() {
@@ -47,7 +47,7 @@ final class WindowSnapper: WindowSnapping {
     func snapFocusedWindow(_ key: WindowSnap.Key, pid: pid_t) -> Bool {
         // Not Hone itself: asking our own windows through AX would wait on the very
         // run loop that is waiting for this answer. (pid 0: no front app known yet.)
-        guard pid > 0, pid != ownPID else { return false }
+        guard pid > 0, pid != Self.ownPID else { return false }
 
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.25)
@@ -78,15 +78,9 @@ final class WindowSnapper: WindowSnapping {
     /// click on a window's green button that we are taking over: `option` false
     /// maximizes (or puts back), `option` true opens macOS full screen.
     func handleGreenButtonClick(at point: CGPoint, option: Bool) -> Bool {
-        // Cheap checks first — this runs for every click in the system. The window
-        // list is front to back, so the first one under the pointer is the one that
-        // got the click; only an ordinary window, and only its top-left corner, is
-        // worth an Accessibility query.
-        guard let top = topWindow(at: point), top.layer == 0, top.pid != ownPID,
-              WindowSnap.isInTrafficLightZone(point, windowBounds: top.bounds)
-        else { return false }
+        guard let pid = Self.ownerOfTrafficLights(at: point) else { return false }
 
-        let app = AXUIElementCreateApplication(top.pid)
+        let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.2)
         var hit: AXUIElement?
         guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit) == .success,
@@ -125,8 +119,26 @@ final class WindowSnapper: WindowSnapping {
     private static let fullScreenButtonSubrole = "AXFullScreenButton"
     private static let zoomButtonSubrole = "AXZoomButton"
 
+    /// Whether a click there can be on a window's green button. Asked on the taps' thread for
+    /// every click in the system, so that nearly all of them go on without waiting for the
+    /// main one.
+    nonisolated static func isTrafficLightClick(at point: CGPoint) -> Bool {
+        ownerOfTrafficLights(at: point) != nil
+    }
+
+    /// The app whose window has its traffic lights around `point`. The window
+    /// list is front to back, so the first one under the pointer is the one that
+    /// got the click; only an ordinary window, and only its top-left corner, is
+    /// worth an Accessibility query.
+    private nonisolated static func ownerOfTrafficLights(at point: CGPoint) -> pid_t? {
+        guard let top = topWindow(at: point), top.layer == 0, top.pid != ownPID,
+              WindowSnap.isInTrafficLightZone(point, windowBounds: top.bounds)
+        else { return nil }
+        return top.pid
+    }
+
     /// The frontmost on-screen window that contains `point`.
-    private func topWindow(at point: CGPoint) -> (pid: pid_t, layer: Int, bounds: CGRect)? {
+    private nonisolated static func topWindow(at point: CGPoint) -> (pid: pid_t, layer: Int, bounds: CGRect)? {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                     kCGNullWindowID) as? [[String: Any]]
         else { return nil }
@@ -181,9 +193,8 @@ final class WindowSnapper: WindowSnapping {
     private func setFrame(of window: AXUIElement, to rect: CGRect) {
         var pid: pid_t = 0
         let app = AXUIElementGetPid(window, &pid) == .success ? AXUIElementCreateApplication(pid) : nil
-        // These run on the main thread, where the tap lives too: don't let a stuck
-        // app hold Hone (and every key and click) up for the default six seconds.
-        // Per element, so the window gets its own.
+        // These run on the main thread: don't let a stuck app hold Hone (and the next
+        // shortcut) up for the default six seconds. Per element, so the window gets its own.
         if let app { AXUIElementSetMessagingTimeout(app, 0.5) }
         AXUIElementSetMessagingTimeout(window, 0.5)
 

@@ -11,6 +11,10 @@ final class WindowsShortcutsSettings {
     /// events it listens to (all six off means no tap at all).
     @ObservationIgnored var onChange: (() -> Void)?
 
+    /// Told after either list of exceptions changes. Apart from `onChange`: the events are
+    /// the same, a running tap only has to know the new list.
+    @ObservationIgnored var onExceptionsChange: (() -> Void)?
+
     var finderCutPaste: Bool {
         didSet { d.set(finderCutPaste, forKey: "windowsShortcuts.finderCutPaste"); onChange?() }
     }
@@ -37,13 +41,13 @@ final class WindowsShortcutsSettings {
     /// Bundle ids where ⌘Q quits at once. Starts empty: like Key Swap's, this is
     /// something the user opts into, never a seeded default.
     var quitExceptions: [String] {
-        didSet { d.set(quitExceptions, forKey: "windowsShortcuts.quitExceptions") }
+        didSet { d.set(quitExceptions, forKey: "windowsShortcuts.quitExceptions"); onExceptionsChange?() }
     }
 
     /// Bundle ids where ⌥ + arrows pass through instead of snapping. Starts empty,
     /// for the same reason.
     var snapExceptions: [String] {
-        didSet { d.set(snapExceptions, forKey: "windowsShortcuts.snapExceptions") }
+        didSet { d.set(snapExceptions, forKey: "windowsShortcuts.snapExceptions"); onExceptionsChange?() }
     }
 
     init(defaults d: UserDefaults = .standard) {

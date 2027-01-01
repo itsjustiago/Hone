@@ -144,13 +144,14 @@ them in sync with the Accessibility permission.
 ```
 Sources/Hone/
 ├── App/            HoneApp (@main, MenuBarExtra + Settings) · AppDelegate
-├── Core/           HoneModule protocol · ModuleManager · Permissions · LaunchAtLogin
+├── Core/           HoneModule protocol · ModuleManager · Permissions · LaunchAtLogin ·
+│                   EventTapThread · MainRelay
 ├── UI/             MenuBarContent · SettingsView
 └── Modules/
     ├── Scroll/     ScrollModule · ScrollEventTap · ScrollAnimator · ScrollSettings(+View)
     ├── WindowPeek/ WindowPeekModule · WindowPeekController · DockObserver ·
     │               WindowEnumerator · WindowFocuser · WindowPeekPanel(+View) · AXHelpers
-    ├── AltTab/     AltTabModule · AltTabController · AltTabHotKeyTap ·
+    ├── AltTab/     AltTabModule · AltTabController · AltTabHotKeyTap · AltTabMachine ·
     │               AltTabWindowLister · AltTabOverlay(+View) · AltTabSettings(+View)
     ├── CleanKeyboard/ CleanKeyboardModule · CleanKeyboardController · KeyboardBlocker ·
     │               CleanKeyboardOverlay(+View) · CleanKeyboardSettings(+View)
@@ -400,6 +401,23 @@ keyboard service appears (`IOServiceAddMatchingNotification`, ~1 s after the las
 
 Key Swap is an event tap, so it runs *after* the HID mapping: with both on, Fn → ⌃
 reaches the apps as ⌘. The pane says so when a destination is ⌃ or ⌘ and Key Swap is on.
+
+### How the keyboard tools answer without the main thread
+
+macOS holds every key an active tap listens to until the tap answers, with the mouse
+waiting behind it. So Key Swap, Alt-Tab and Windows Shortcuts answer on a thread of their
+own (`EventTapThread`), and an ordinary key never waits for Hone's interface, however busy:
+
+- **What is needed to answer is kept there**, under a lock, and the main thread tells it of
+  every change: the app in front, the exceptions, the switches, the swap in the HID mapping
+  (`KeySwapRewriter`, `AltTabFilter`, `WindowsShortcutsFilter`).
+- **What follows from a key goes to the main thread afterwards**, in order, through
+  `MainRelay`. ⌥Tab is swallowed and counts as an open switcher at once; if there was
+  nothing to switch between, the main thread says so with the number of that session, so it
+  can't close a newer one.
+- **Only a key that can be a Windows shortcut waits** (⌘Q, ⌥ + arrows, ⌘X, ⌘V and F2 in the
+  Finder, a click on a window's traffic lights), and not for long: the main thread has
+  100 ms to take it, or it goes to the app as it was typed and is not looked at again.
 
 ### How the keyboard tools work under secure input
 

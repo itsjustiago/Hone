@@ -521,7 +521,7 @@ final class SecureInputFallbackTests: XCTestCase {
 
     /// Alt-Tab as the app has it, without its tap: the switcher opens, and nothing is drawn.
     private func altTab(_ modifier: CGEventFlags, log: @escaping (String) -> Void = { _ in }) -> AltTabHotKeyTap {
-        let tap = AltTabHotKeyTap(fallback: fallback)
+        let tap = AltTabHotKeyTap(fallback: fallback, relay: MainRelay { $0() })
         tap.modifierFlag = modifier
         tap.onActivate = { backward in log(backward ? "open back" : "open"); return true }
         tap.onStep = { log($0 ? "back" : "next") }
@@ -534,7 +534,7 @@ final class SecureInputFallbackTests: XCTestCase {
     private func flagsChanged(_ flags: CGEventFlags, to tap: AltTabHotKeyTap) throws {
         let event = try XCTUnwrap(CGEvent(source: nil)) // made, never posted
         event.flags = flags
-        _ = tap.handle(type: .flagsChanged, event: event)
+        _ = tap.filter.handle(type: .flagsChanged, event: event)
     }
 
     // MARK: Going in and out
@@ -1167,7 +1167,7 @@ final class SecureInputFallbackTests: XCTestCase {
         shortcuts.hotKeyState = .init(holdToQuit: true)
         block(true)
         let quit = Combo(Rules.keyQ, .maskCommand)
-        fallback.tapHandled(code: Rules.keyQ)
+        fallback.tapHandled(code: Rules.keyQ, at: now)
         now += 0.05
         hotKeys.press(quit)
         XCTAssertTrue(shortcuts.pressed.isEmpty)
@@ -1283,7 +1283,7 @@ final class WindowsShortcutsHotKeyTests: XCTestCase {
                 outlet: { pid in KeyOutlet { key, flags in self.sent.append((pid, key, flags)) } },
                 now: { self.now }, wait: {}, keepWatchdog: { _ in }))
         tap = WindowsShortcutsTap(
-            settings: settings, fallback: fallback,
+            settings: settings, fallback: fallback, relay: MainRelay { $0() },
             environment: .init(
                 now: { self.now },
                 pasteboardChangeCount: { self.changeCount },

@@ -15,6 +15,8 @@ protocol SecureInputKeySwapClient: AnyObject {
 @MainActor
 protocol SecureInputAltTabClient: AnyObject {
     var hotKeyState: SecureInputHotKeys.AltTab { get }
+    /// ⌘ ⇄ ⌃ went into the HID mapping or came out of it.
+    func hidSwapChanged()
     func hotKeyPressed(code: Int64, backward: Bool)
     /// The switcher is open by a hotkey: pick if the modifier is already up.
     func commitIfReleased()
@@ -151,6 +153,7 @@ final class SecureInputFallback {
             waits += 1
         }
         mapping.setSwapped(false)
+        tellSwapChanged()
     }
 
     // The tools join while their tap is running and leave when it stops.
@@ -202,9 +205,13 @@ final class SecureInputFallback {
         if isActive { scheduleEvaluation() }
     }
 
-    /// A tap acted on this key, so a hotkey on the same press must not.
-    func tapHandled(code: Int64) {
-        lastTapKey = (code, environment.now())
+    /// What tells the time here; also read on the taps' thread.
+    var clock: () -> TimeInterval { environment.now }
+
+    /// A tap acted on this key, so a hotkey on the same press must not. `time` is when the
+    /// tap got it, by `clock`: this can be told much later, with the main thread busy.
+    func tapHandled(code: Int64, at time: TimeInterval) {
+        lastTapKey = (code, time)
     }
 
     func isSecureInputOn() -> Bool { environment.isSecureInputOn() }
@@ -348,7 +355,13 @@ final class SecureInputFallback {
         } else {
             watcher.stop()
         }
+        tellSwapChanged()
+    }
+
+    /// The taps answer on a thread of their own and keep a copy of this.
+    private func tellSwapChanged() {
         keySwap?.hidSwapChanged()
+        altTab?.hidSwapChanged()
     }
 
     /// The Mac woke up or a keyboard appeared.
