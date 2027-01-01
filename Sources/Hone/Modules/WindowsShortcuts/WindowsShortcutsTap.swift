@@ -17,7 +17,8 @@ import os
 /// `perform`; the only difference is where a rewritten key is sent (`KeyOutlet`).
 ///
 /// Events are answered on the taps' thread by `WindowsShortcutsFilter`, which only comes here,
-/// to the main thread, with a key that can be a shortcut.
+/// to the main thread, with a key that can be a shortcut. It holds ⌘Q by itself and says when
+/// it went down and came up; the card, the timer and the quit are done here.
 ///
 /// The two window ones are not: ⌥ + arrows and a click on a window's green button
 /// are swallowed and `WindowSnapper` moves the window instead.
@@ -90,7 +91,7 @@ final class WindowsShortcutsTap {
     /// `NSWorkspace` inside the callback would be an IPC round-trip per keystroke —
     /// slow enough for the OS to kill the tap by timeout.
     private var frontmostBundleID: String?
-    private var frontmostPID: pid_t = 0
+    fileprivate var frontmostPID: pid_t = 0
 
     private var cutTracker = FinderCutTracker() {
         // ⌘V is only a hotkey while there is a cut to paste.
@@ -101,11 +102,18 @@ final class WindowsShortcutsTap {
         }
     }
     private var quit = QuitHold()
-    /// The hold in progress came from a hotkey, so its release will too.
-    private var quitIsFromHotKey = false
-    /// The app a hold started in; the quit is dropped if another one is in front
-    /// by the time it fires.
-    private var quitTargetPID: pid_t?
+    /// The hold `quit` is about.
+    private var heldQuit: HeldQuit?
+
+    fileprivate struct HeldQuit {
+        /// As the gate counts them.
+        let number: Int
+        /// The app it started in; the quit is dropped if another one is in front by the time
+        /// it fires.
+        let pid: pid_t
+        /// It came from a hotkey, so its release will too.
+        let isFromHotKey: Bool
+    }
 
     init(settings: WindowsShortcutsSettings, fallback: SecureInputFallback? = nil,
          relay: MainRelay = .shared, environment: Environment = .system,
@@ -150,7 +158,8 @@ final class WindowsShortcutsTap {
                       snapWindows: settings.snapWindows,
                       greenButtonMaximizes: settings.greenButtonMaximizes,
                       quitExceptions: settings.quitExceptions, snapExceptions: settings.snapExceptions,
-                      frontBundleID: frontmostBundleID, isCutting: cutTracker.phase != .idle)
+                      frontBundleID: frontmostBundleID, frontPID: frontmostPID,
+                      isCutting: cutTracker.phase != .idle)
     }
 
     /// The filter goes by a copy, on its own thread: it has to be told of every change.
@@ -215,7 +224,7 @@ final class WindowsShortcutsTap {
         frontmostPID = 0
 
         quit = QuitHold()
-        quitTargetPID = nil
+        heldQuit = nil
         hud.hide()
         cutTracker = FinderCutTracker()
         filter = WindowsShortcutsFilter(relay: relay, clock: fallback.clock,
@@ -228,15 +237,14 @@ final class WindowsShortcutsTap {
     /// A key that can be this shortcut, from the tap or from a hotkey. Returns `true` when it
     /// was ours, so the app must not get it; `outlet` is where what it becomes is sent.
     fileprivate func perform(_ shortcut: Rules.Shortcut, code: Int64, flags: CGEventFlags,
-                             via outlet: KeyOutlet, isHotKey: Bool = false) -> Bool {
+                             via outlet: KeyOutlet) -> Bool {
         // The app in front or a switch may have changed while the key was on its way here.
         guard Rules.shortcut(code: code, flags: flags, in: context) == shortcut else { return false }
 
         let isOurs: Bool
         switch shortcut {
         case .quit:
-            beginQuitHold(isHotKey: isHotKey)
-            return true
+            return false // the gate holds it without asking
         case .snap(let key):
             isOurs = snapper.snapFocusedWindow(key, pid: frontmostPID)
         case .cut:
@@ -285,46 +293,50 @@ final class WindowsShortcutsTap {
 
     // MARK: Hold ⌘Q
 
-    private func beginQuitHold(isHotKey: Bool) {
-        // The last one is over, or this would be part of it, even if word of that is still on
-        // its way here (`quitHoldEnded`).
-        _ = quit.release()
-        _ = quit.press(isRepeat: false, at: environment.now())
-        quitIsFromHotKey = isHotKey
-        quitTargetPID = frontmostPID
-        // Before anything that takes time: should the taps' thread stop waiting, the Q coming
-        // up has to end this hold.
-        filter.take(key: Rules.keyQ, startsQuitHold: true)
+    /// A ⌘Q went down at `time` and is being held, or was: with the main thread held up, this
+    /// can be told late, and with the Q already up.
+    fileprivate func quitHoldBegan(_ held: HeldQuit, at time: TimeInterval) {
+        _ = quit.release() // the last one is over, or this would be part of it
+        _ = quit.press(isRepeat: false, at: time)
+        heldQuit = held
+        guard filter.isHolding(held.number) else { return } // how it ended is next in line
 
-        hud.show(icon: environment.icon(frontmostPID), duration: QuitHold.duration, tint: tint)
-        environment.after(QuitHold.duration) { [weak self] in self?.checkQuitHold() }
+        let left = QuitHold.duration - (environment.now() - time)
+        guard left > 0 else { return checkQuitHold(held.number) }
+        hud.show(icon: environment.icon(held.pid), duration: left, tint: tint)
+        environment.after(left) { [weak self] in self?.checkQuitHold(held.number) }
     }
 
-    /// Q came up, ⌘ was let go, or the tap may have missed one of those.
-    fileprivate func quitHoldEnded() {
-        guard !filter.isQuitHeld else { return } // a newer one is on, and has cleared that one
-        quitTargetPID = nil
+    /// Q came up or ⌘ was let go, at `time`; `nil` when the tap may have missed one of those.
+    fileprivate func quitHoldEnded(_ number: Int, at time: TimeInterval?) {
+        guard heldQuit?.number == number else { return }
+        // Held for long enough, with the main thread too busy to see it happen.
+        if let time, quit.shouldQuit(at: time) { quitHeldApp() }
         if quit.release() { hud.hide() }
+        heldQuit = nil
     }
 
-    private func checkQuitHold() {
+    private func checkQuitHold(_ number: Int) {
         // The filter knows first: with the main thread held up, Q can be up already and the
-        // word of it still on its way here.
-        guard filter.isQuitHeld, quit.shouldQuit(at: environment.now()) else { return }
-        hud.hide()
+        // word of it, which says for how long it was held, still on its way here.
+        guard heldQuit?.number == number, filter.isHolding(number),
+              quit.shouldQuit(at: environment.now())
+        else { return }
+        quitHeldApp()
+    }
 
-        let target = quitTargetPID
-        quitTargetPID = nil
+    private func quitHeldApp() {
+        hud.hide()
         // The app in front changed while holding: don't quit a different one.
-        guard let target, environment.frontmostPID() == target else { return }
+        guard let heldQuit, environment.frontmostPID() == heldQuit.pid else { return }
         // Secure input came on during a hold the tap started: it would not have seen Q come
         // up, so there is no telling whether it is still held.
-        if !quitIsFromHotKey, fallback.isSecureInputOn() { return }
+        if !heldQuit.isFromHotKey, fallback.isSecureInputOn() { return }
 
         // ⌘Q is a hotkey of ours right now and a press at the HID level would set it off, so
         // it goes straight to the app.
         if fallback.isActive {
-            fallback.outlet(to: target).press(Rules.keyQ, .maskCommand)
+            fallback.outlet(to: heldQuit.pid).press(Rules.keyQ, .maskCommand)
             return
         }
 
@@ -359,6 +371,8 @@ final class WindowsShortcutsTap {
         }
         guard let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return false }
         let element = focused as! AXUIElement // checked just above
+        // The deadline is per element: what the app hands back doesn't inherit it.
+        AXUIElementSetMessagingTimeout(element, 0.2)
 
         var role: CFTypeRef?
         switch AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) {
@@ -384,30 +398,30 @@ extension WindowsShortcutsTap: SecureInputShortcutsClient {
     /// what was cut, so it goes on to the Finder as the plain ⌘V it is.
     func hotKeyPressed(code: Int64, flags: CGEventFlags, via outlet: KeyOutlet) -> Bool {
         publish() // already on the main thread: no need to go by what it was last told
-        switch filter.key(code: code, isDown: true, isRepeat: false, flags: flags) {
+        switch filter.key(code: code, isDown: true, isRepeat: false, flags: flags, isHotKey: true) {
         case .pass: return false
-        case .swallow: return true
-        case .ask(let shortcut): return perform(shortcut, code: code, flags: flags, via: outlet, isHotKey: true)
+        case .swallow, .holdQuit: return true
+        case .ask(let shortcut): return perform(shortcut, code: code, flags: flags, via: outlet)
         }
     }
 
     func hotKeyReleased(code: Int64) {
-        _ = filter.key(code: code, isDown: false, isRepeat: false, flags: [])
+        _ = filter.key(code: code, isDown: false, isRepeat: false, flags: [], isHotKey: true)
     }
 }
 
 // MARK: - The taps' thread
 
 /// The gate behind a lock, answering on the taps' thread. An ordinary key or click never
-/// waits for the main thread. One that can be a shortcut does, but not for long: if the main
-/// thread doesn't take it in time, it goes to the app as it was typed and is not looked at
-/// again.
+/// waits for the main thread, and neither does ⌘Q. One that can be another shortcut does, but
+/// not for long: if the main thread doesn't take it in time, it goes to the app as it was typed
+/// and is not looked at again.
 final class WindowsShortcutsFilter: @unchecked Sendable {
-    /// How long the main thread has to take the question, and then to answer it: the other
-    /// apps it asks have deadlines of their own, and past a second the system stops waiting
-    /// for the tap.
-    static let startLimit: TimeInterval = 0.1
-    static let finishLimit: TimeInterval = 1
+    /// How long the main thread has to take the question (it can still be busy with the
+    /// shortcut before), and then to answer it. Past a second in all the system stops waiting
+    /// for the tap and turns it off.
+    static let startLimit: TimeInterval = 0.4
+    static let finishLimit: TimeInterval = 0.4
 
     private let gate = OSAllocatedUnfairLock(initialState: WindowsShortcutsGate())
     private let relay: MainRelay
@@ -422,19 +436,21 @@ final class WindowsShortcutsFilter: @unchecked Sendable {
         self.isTrafficLightClick = isTrafficLightClick
     }
 
-    var isQuitHeld: Bool { gate.withLock { $0.isQuitHeld } }
+    /// That ⌘Q is still down.
+    func isHolding(_ number: Int) -> Bool { gate.withLock { $0.isQuitHeld && $0.quitHold == number } }
 
     func setContext(_ context: WindowShortcutRules.Context) { gate.withLock { $0.context = context } }
 
-    func take(key: Int64, startsQuitHold: Bool = false) {
-        gate.withLock { $0.take(key: key, startsQuitHold: startsQuitHold) }
-    }
+    func take(key: Int64) { gate.withLock { $0.take(key: key) } }
 
     /// The system had the tap off for a moment.
-    func interrupted() { change { $0.interrupted() } }
+    func interrupted() { change(at: nil) { $0.interrupted() } }
 
-    func key(code: Int64, isDown: Bool, isRepeat: Bool, flags: CGEventFlags) -> WindowsShortcutsGate.Verdict {
-        change { $0.key(code: code, isDown: isDown, isRepeat: isRepeat, flags: flags) }
+    func key(code: Int64, isDown: Bool, isRepeat: Bool, flags: CGEventFlags,
+             isHotKey: Bool = false) -> WindowsShortcutsGate.Verdict {
+        change(at: clock(), isHotKey: isHotKey) {
+            $0.key(code: code, isDown: isDown, isRepeat: isRepeat, flags: flags)
+        }
     }
 
     /// Returns `nil` to swallow the event, or the event itself to let it through. `outlet` is
@@ -461,14 +477,17 @@ final class WindowsShortcutsFilter: @unchecked Sendable {
             let isOurs: Bool
             switch key(code: code, isDown: isDown, isRepeat: isRepeat, flags: flags) {
             case .pass: isOurs = false
-            case .swallow: isOurs = true
+            case .swallow, .holdQuit: isOurs = true
             case .ask(let shortcut): isOurs = ask(shortcut, code: code, flags: flags, outlet: outlet)
             }
-            if isOurs, isDown { tell { $0.fallback.tapHandled(code: code, at: time) } }
+            if isOurs, isDown {
+                tell { $0.fallback.tapHandled(code: code, at: time) }
+                relay.flush()
+            }
             return isOurs
 
         case .flagsChanged:
-            if isHardware { change { $0.modifiersChanged(flags) } }
+            if isHardware { change(at: clock()) { $0.modifiersChanged(flags) } }
             return false // modifiers always go through
 
         case .otherMouseDown:
@@ -507,13 +526,24 @@ final class WindowsShortcutsFilter: @unchecked Sendable {
     /// because only here, and only until this event is let go, can it be put in its place.
     private func ask(_ shortcut: WindowShortcutRules.Shortcut, code: Int64, flags: CGEventFlags,
                      outlet: KeyOutlet) -> Bool {
-        typealias Outcome = (isOurs: Bool, presses: [(key: Int64, flags: CGEventFlags)])
+        typealias Outcome = (isOurs: Bool, presses: [(key: Int64, flags: CGEventFlags)], pid: pid_t)
         let reply = ask({ owner -> Outcome in
             var presses: [(key: Int64, flags: CGEventFlags)] = []
+            let pid = owner.frontmostPID
             let isOurs = owner.perform(shortcut, code: code, flags: flags,
                                        via: KeyOutlet { presses.append(($0, $1)) })
-            return (isOurs, presses)
-        }, otherwise: (isOurs: false, presses: []))
+            return (isOurs, presses, pid)
+        }, otherwise: (isOurs: false, presses: [], pid: 0), late: { owner, outcome in
+            // The event is gone by now, and the app got nothing. What the key turned out to
+            // be, itself included, goes straight to the app it was pressed in.
+            guard outcome.pid > 0 else { return }
+            let app = owner.fallback.outlet(to: outcome.pid)
+            if outcome.isOurs {
+                outcome.presses.forEach { app.press($0.key, $0.flags) }
+            } else {
+                app.press(code, flags)
+            }
+        })
 
         switch reply {
         case .answered(let answer):
@@ -528,31 +558,49 @@ final class WindowsShortcutsFilter: @unchecked Sendable {
         }
     }
 
-    /// Changes the gate, and lets the main thread know if that ended the ⌘Q being held.
-    private func change<Answer>(_ change: (inout WindowsShortcutsGate) -> Answer) -> Answer {
-        let (answer, holdEnded) = gate.withLockUnchecked { gate in
+    /// Changes the gate, and lets the main thread know of a ⌘Q that started or stopped being
+    /// held with that, and when (`nil`: there is no telling). The word of it takes its place in
+    /// line with the lock still held, so two threads can't leave it out of order.
+    private func change<Answer>(at time: TimeInterval?, isHotKey: Bool = false,
+                                _ change: (inout WindowsShortcutsGate) -> Answer) -> Answer {
+        let answer = gate.withLockUnchecked { gate in
             let wasHeld = gate.isQuitHeld
             let answer = change(&gate)
-            return (answer, wasHeld && !gate.isQuitHeld)
+            let number = gate.quitHold
+            if wasHeld, !gate.isQuitHeld {
+                tell { $0.quitHoldEnded(number, at: time) }
+            } else if !wasHeld, gate.isQuitHeld, let time {
+                let held = WindowsShortcutsTap.HeldQuit(number: number, pid: gate.context.frontPID,
+                                                        isFromHotKey: isHotKey)
+                tell { $0.quitHoldBegan(held, at: time) }
+            }
+            return answer
         }
-        if holdEnded { tell { $0.quitHoldEnded() } }
+        relay.flush()
         return answer
     }
 
-    /// Work for the main thread, dropped if the tap was replaced before it got there.
+    /// Puts work in the main thread's line, dropped if the tap was replaced before it got
+    /// there. `relay.flush()` sends it on its way.
     private func tell(_ work: @escaping @MainActor (WindowsShortcutsTap) -> Void) {
-        relay.run { [weak self] in
+        relay.enqueue { [weak self] in
             guard let self, let owner, owner.filter === self else { return }
             work(owner)
         }
     }
 
-    /// The same, waiting for the answer within the limits above.
+    /// The same, waiting for the answer within the limits above. `late` gets one that came
+    /// after them.
     private func ask<Answer>(_ question: @escaping @MainActor (WindowsShortcutsTap) -> Answer,
-                             otherwise nothing: Answer) -> MainRelay.Reply<Answer> {
-        relay.ask(startLimit: Self.startLimit, finishLimit: Self.finishLimit) { [weak self] in
+                             otherwise nothing: Answer,
+                             late: @escaping @MainActor (WindowsShortcutsTap, Answer) -> Void = { _, _ in }
+    ) -> MainRelay.Reply<Answer> {
+        relay.ask(startLimit: Self.startLimit, finishLimit: Self.finishLimit, { [weak self] in
             guard let self, let owner, owner.filter === self else { return nothing }
             return question(owner)
-        }
+        }, late: { [weak self] answer in
+            guard let owner = self?.owner else { return }
+            late(owner, answer)
+        })
     }
 }

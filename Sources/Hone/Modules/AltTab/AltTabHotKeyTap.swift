@@ -196,8 +196,23 @@ extension AltTabHotKeyTap: SecureInputAltTabClient {
 /// The machine behind a lock, so the taps' thread answers a key at once and the main thread
 /// (hotkeys, the mouse, the settings) can move it too. What follows from a key is left for the
 /// main thread, in the order it happened.
+///
+/// The one key that does wait is what is typed right after a switch, while the main thread is
+/// still making it: let go at once, it would land in the window being left.
 final class AltTabFilter: @unchecked Sendable {
+    /// How long a switch can hold back what is typed after it, counting from the switch and
+    /// not from each key.
+    static let switchLimit: TimeInterval = 0.3
+
+    /// A switch asked for and not made yet.
+    private final class Switch: Sendable {
+        let deadline = DispatchTime.now() + AltTabFilter.switchLimit
+        let isMade = DispatchSemaphore(value: 0)
+    }
+
     private let machine = OSAllocatedUnfairLock(initialState: AltTabMachine())
+    /// The last one asked for: the main thread makes them in order.
+    private let pendingSwitch = OSAllocatedUnfairLock<Switch?>(initialState: nil)
     private let relay: MainRelay
     private let clock: () -> TimeInterval
     /// Set before the tap is installed and only followed on the main thread.
@@ -243,11 +258,14 @@ final class AltTabFilter: @unchecked Sendable {
                 if isOurs { tell { $0.fallback.tapHandled(code: code, at: time) } }
                 return (isOurs, order)
             }
-            return isOurs ? nil : Unmanaged.passUnretained(event)
+            if isOurs { return nil }
+            waitForSwitch()
+            return Unmanaged.passUnretained(event)
 
         case .keyUp:
-            // Swallow key-ups while modal so a released Tab/arrow can't reach the app.
-            return isActive ? nil : Unmanaged.passUnretained(event)
+            // A released Tab or arrow can't reach the app, which never saw it pressed.
+            let code = event.getIntegerValueField(.keyboardEventKeycode)
+            return machine.withLock { $0.keyUp(code: code) } ? nil : Unmanaged.passUnretained(event)
 
         default:
             return Unmanaged.passUnretained(event)
@@ -278,16 +296,36 @@ final class AltTabFilter: @unchecked Sendable {
             let (answer, order) = change(&machine)
             // Which keys have to be hotkeys depends on it.
             if machine.isActive != wasActive { tell { $0.fallback.setNeedsUpdate() } }
-            if let order { tell { $0.carryOut(order) } }
+            if let order { give(order) }
             return answer
         }
         relay.flush()
         return answer
     }
 
-    /// Work for the main thread, dropped if the tap was stopped before it got there.
-    private func tell(_ work: @escaping @MainActor (AltTabHotKeyTap) -> Void) {
+    private func give(_ order: AltTabMachine.Order) {
+        guard order.command == .commit else { return tell { $0.carryOut(order) } }
+        let pending = Switch()
+        pendingSwitch.withLock { $0 = pending }
+        tell({ $0.carryOut(order) }, finally: { [pendingSwitch] in
+            pendingSwitch.withLock { if $0 === pending { $0 = nil } }
+            pending.isMade.signal()
+        })
+    }
+
+    /// Nothing to wait for, nearly always. With no lock held, and never past the limit: the
+    /// main thread may be busy, or taking this very tap out.
+    private func waitForSwitch() {
+        guard let pending = pendingSwitch.withLock({ $0 }) else { return }
+        _ = pending.isMade.wait(timeout: pending.deadline)
+    }
+
+    /// Work for the main thread, dropped if the tap was stopped before it got there. `finally`
+    /// comes after it either way.
+    private func tell(_ work: @escaping @MainActor (AltTabHotKeyTap) -> Void,
+                      finally done: @escaping () -> Void = {}) {
         relay.enqueue { [weak self] in
+            defer { done() }
             guard let self, let owner, owner.filter === self else { return }
             work(owner)
         }

@@ -111,6 +111,7 @@ enum WindowShortcutRules {
         var snapExceptions: [String] = []
         /// The app in front.
         var frontBundleID: String?
+        var frontPID: pid_t = 0
         /// There are files cut in the Finder, waiting for a paste.
         var isCutting = false
     }

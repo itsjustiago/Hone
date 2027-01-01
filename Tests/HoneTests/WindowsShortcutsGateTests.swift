@@ -76,14 +76,14 @@ final class WindowsShortcutsGateTests: XCTestCase {
 
     func testTheRestOfASwallowedPressIsSwallowed() {
         XCTAssertEqual(down(Rules.keyLeftArrow, .maskAlternate), .ask(.snap(.left)))
-        gate.take(key: Rules.keyLeftArrow, startsQuitHold: false)
+        gate.take(key: Rules.keyLeftArrow)
         XCTAssertEqual(down(Rules.keyLeftArrow, .maskAlternate, isRepeat: true), .swallow)
         XCTAssertEqual(up(Rules.keyLeftArrow), .swallow)
         XCTAssertEqual(up(Rules.keyLeftArrow), .pass, "only the one")
     }
 
     func testAPressAfterAMissedReleaseIsANewOne() {
-        gate.take(key: Rules.keyF2, startsQuitHold: false)
+        gate.take(key: Rules.keyF2)
         XCTAssertEqual(down(Rules.keyF2), .pass)
         XCTAssertEqual(up(Rules.keyF2), .pass)
     }
@@ -91,18 +91,19 @@ final class WindowsShortcutsGateTests: XCTestCase {
     // MARK: Hold ⌘Q
 
     func testEveryQIsPartOfTheHoldUntilItComesUp() {
-        XCTAssertEqual(down(Rules.keyQ, .maskCommand), .ask(.quit))
-        XCTAssertFalse(gate.isQuitHeld, "not until the main thread takes it")
-        gate.take(key: Rules.keyQ, startsQuitHold: true)
+        XCTAssertEqual(down(Rules.keyQ, .maskCommand), .holdQuit)
+        XCTAssertTrue(gate.isQuitHeld, "at once, and nobody is asked")
+        XCTAssertEqual(gate.quitHold, 1)
         XCTAssertEqual(down(Rules.keyQ, .maskCommand, isRepeat: true), .swallow)
         XCTAssertTrue(gate.isQuitHeld)
         XCTAssertEqual(up(Rules.keyQ, .maskCommand), .swallow)
         XCTAssertFalse(gate.isQuitHeld)
-        XCTAssertEqual(down(Rules.keyQ, .maskCommand), .ask(.quit), "the next one is another hold")
+        XCTAssertEqual(down(Rules.keyQ, .maskCommand), .holdQuit)
+        XCTAssertEqual(gate.quitHold, 2, "the next one is another hold")
     }
 
     func testLettingGoOfCommandEndsTheHoldAndStillEatsTheQ() {
-        gate.take(key: Rules.keyQ, startsQuitHold: true)
+        XCTAssertEqual(down(Rules.keyQ, .maskCommand), .holdQuit)
         gate.modifiersChanged([.maskCommand, .maskShift])
         XCTAssertTrue(gate.isQuitHeld)
         gate.modifiersChanged([])
@@ -112,7 +113,7 @@ final class WindowsShortcutsGateTests: XCTestCase {
     }
 
     func testAnInterruptionEndsTheHoldAndAClickCutInHalf() {
-        gate.take(key: Rules.keyQ, startsQuitHold: true)
+        XCTAssertEqual(down(Rules.keyQ, .maskCommand), .holdQuit)
         gate.takeLeftButton()
         gate.interrupted()
         XCTAssertFalse(gate.isQuitHeld)
@@ -125,7 +126,7 @@ final class WindowsShortcutsGateTests: XCTestCase {
         XCTAssertTrue(gate.commandTabOpen)
         XCTAssertEqual(down(Rules.keyQ, .maskCommand), .pass)
         gate.modifiersChanged([])
-        XCTAssertEqual(down(Rules.keyQ, .maskCommand), .ask(.quit))
+        XCTAssertEqual(down(Rules.keyQ, .maskCommand), .holdQuit)
     }
 
     func testOnlyAPlainCommandQOutsideTheExceptionsIsHeld() {

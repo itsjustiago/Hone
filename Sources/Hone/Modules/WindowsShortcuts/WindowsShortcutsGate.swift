@@ -11,6 +11,9 @@ struct WindowsShortcutsGate {
     enum Verdict: Equatable {
         case pass
         case swallow
+        /// A ⌘Q going down: swallowed, and a hold (`quitHold`) has started. There is nothing
+        /// to ask about it, and letting it through for lack of an answer would quit the app.
+        case holdQuit
         /// It is this shortcut, if the main thread finds it can be done right now.
         case ask(WindowShortcutRules.Shortcut)
     }
@@ -22,6 +25,9 @@ struct WindowsShortcutsGate {
     private(set) var commandTabOpen = false
     /// A ⌘Q is being held, or was held for long enough and hasn't come up yet.
     private(set) var isQuitHeld = false
+    /// The number of that hold, or of the last one. The main thread hears of them later, and
+    /// has to know which one it is being told about.
+    private(set) var quitHold = 0
 
     /// Keys whose press was swallowed: their repeats and their key-up go too, so
     /// the app never sees half a press. A set, because a held ⌘Q can overlap with
@@ -61,7 +67,11 @@ struct WindowsShortcutsGate {
         guard isDown, !isRepeat, let shortcut = Rules.shortcut(code: code, flags: flags, in: context),
               !(shortcut == .quit && commandTabOpen)
         else { return .pass }
-        return .ask(shortcut)
+        guard shortcut == .quit else { return .ask(shortcut) }
+        swallowedKeys.insert(code)
+        isQuitHeld = true
+        quitHold += 1
+        return .holdQuit
     }
 
     /// ⌘ let go: the hold is off, fired or not — so a Q release that never arrived
@@ -73,10 +83,7 @@ struct WindowsShortcutsGate {
     }
 
     /// The press of this key was swallowed.
-    mutating func take(key: Int64, startsQuitHold: Bool) {
-        swallowedKeys.insert(key)
-        if startsQuitHold { isQuitHeld = true }
-    }
+    mutating func take(key: Int64) { swallowedKeys.insert(key) }
 
     /// The system had the tap off for a moment. Releases may have been missed meanwhile, so a
     /// hold can't be trusted; keys already swallowed stay so until they come up, or a Q that

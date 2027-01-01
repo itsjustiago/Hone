@@ -350,12 +350,13 @@ final class SecureInputFallback {
 
     private func swapChanged() {
         needsRewrite = false
+        // First: until they know, a key is swapped twice or not at all.
+        tellSwapChanged()
         if isSwappedInHID {
             watcher.start { [weak self] in self?.mappingMayBeLost() }
         } else {
             watcher.stop()
         }
-        tellSwapChanged()
     }
 
     /// The taps answer on a thread of their own and keep a copy of this.

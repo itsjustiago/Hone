@@ -53,43 +53,77 @@ final class MainRelay: @unchecked Sendable {
         case answered(Answer)
         /// The main thread was busy. The question is withdrawn: it will not be looked at.
         case notStarted
-        /// It is being answered, and taking too long to wait for.
+        /// It is being answered, and taking too long to wait for. `late` gets the answer.
         case unfinished
     }
 
     /// Asks the main thread something and waits, but not for long: an event is being held.
     /// Either the main thread takes the question within `startLimit` or it never does, so a
-    /// key let through for lack of an answer can't be acted on later as well.
+    /// key let through for lack of an answer can't be acted on later as well. An answer that
+    /// misses `finishLimit` goes to `late`, on the main thread: what was done is not undone,
+    /// so what follows from it still has to happen. It goes to one of the two, never to both.
     func ask<Answer>(startLimit: TimeInterval, finishLimit: TimeInterval,
-                     _ question: @escaping @MainActor () -> Answer) -> Reply<Answer> {
+                     _ question: @escaping @MainActor () -> Answer,
+                     late: @escaping @MainActor (Answer) -> Void = { _ in }) -> Reply<Answer> {
         let exchange = Exchange<Answer>()
         run {
-            guard exchange.claim() else { return }
-            exchange.started.signal()
+            guard exchange.start() else { return }
             let answer = question()
-            exchange.answer.withLockUnchecked { $0 = answer }
-            exchange.finished.signal()
+            if !exchange.finish(with: answer) { late(answer) }
         }
-        if exchange.started.wait(timeout: .now() + startLimit) == .timedOut, exchange.claim() {
+        if exchange.started.wait(timeout: .now() + startLimit) == .timedOut, exchange.withdraw() {
             return .notStarted
         }
-        guard exchange.finished.wait(timeout: .now() + finishLimit) == .success,
-              let answer = exchange.answer.withLockUnchecked({ $0 })
-        else { return .unfinished }
-        return .answered(answer)
+        _ = exchange.finished.wait(timeout: .now() + finishLimit)
+        return exchange.collect()
     }
 
+    /// Where a question is, between the two threads. Each step is taken under the lock, so
+    /// giving up on it and answering it can't both happen.
     private final class Exchange<Answer>: @unchecked Sendable {
+        private enum Stage { case asked, started, answered(Answer), abandoned }
+
         let started = DispatchSemaphore(value: 0)
         let finished = DispatchSemaphore(value: 0)
-        let answer = OSAllocatedUnfairLock<Answer?>(uncheckedState: nil)
-        private let claimed = OSAllocatedUnfairLock(initialState: false)
+        private let stage = OSAllocatedUnfairLock<Stage>(uncheckedState: .asked)
 
-        /// `true` for the first to ask: the main thread to answer, or the other to give up.
-        func claim() -> Bool {
-            claimed.withLock { claimed in
-                defer { claimed = true }
-                return !claimed
+        /// The main thread takes it, unless it was withdrawn.
+        func start() -> Bool {
+            let isWanted = stage.withLockUnchecked { stage in
+                guard case .asked = stage else { return false }
+                stage = .started
+                return true
+            }
+            if isWanted { started.signal() }
+            return isWanted
+        }
+
+        /// Nobody took it in time. `false` if the main thread just did.
+        func withdraw() -> Bool {
+            stage.withLockUnchecked { stage in
+                guard case .asked = stage else { return false }
+                stage = .abandoned
+                return true
+            }
+        }
+
+        /// `false` if nobody is waiting for the answer any more.
+        func finish(with answer: Answer) -> Bool {
+            let isAwaited = stage.withLockUnchecked { stage in
+                guard case .started = stage else { return false }
+                stage = .answered(answer)
+                return true
+            }
+            if isAwaited { finished.signal() }
+            return isAwaited
+        }
+
+        /// The answer, or the end of the wait for it.
+        func collect() -> Reply<Answer> {
+            stage.withLockUnchecked { stage in
+                if case .answered(let answer) = stage { return .answered(answer) }
+                stage = .abandoned
+                return .unfinished
             }
         }
     }

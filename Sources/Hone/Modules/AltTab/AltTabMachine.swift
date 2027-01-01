@@ -33,6 +33,8 @@ struct AltTabMachine {
     private(set) var session = 0
     /// The modifiers on the last change seen; `nil` when one may have been missed.
     private var lastFlags: CGEventFlags?
+    /// Keys whose press the app never got, until they come up.
+    private var swallowedKeys: Set<Int64> = []
 
     /// The modifier as it comes on the events (see `SecureInputHotKeys.effectiveModifier`).
     var eventModifier: CGEventFlags {
@@ -46,15 +48,35 @@ struct AltTabMachine {
         return close(.commit)
     }
 
-    /// Changes may have been missed, so the last one seen says nothing any more.
+    /// Changes may have been missed, so the last one seen says nothing any more, and neither
+    /// does what was down.
     mutating func interrupted() {
         lastFlags = nil
+        swallowedKeys = []
     }
 
     /// One key press, from the tap or from a hotkey. `isOurs` when it was the switcher's, so
     /// the app must not get it.
     mutating func keyDown(code: Int64, hasModifier: Bool, backward: Bool,
                           isRepeat: Bool) -> (isOurs: Bool, order: Order?) {
+        let answer = press(code, hasModifier: hasModifier, backward: backward, isRepeat: isRepeat)
+        if !answer.isOurs {
+            swallowedKeys.remove(code)
+        } else if !isRepeat { // eating the repeats of a press the app did get changes nothing
+            swallowedKeys.insert(code)
+        }
+        return answer
+    }
+
+    /// `true` when the app must not get this key-up: it never got the press. Whether a
+    /// session is on says nothing about that. A key that was down before it (W, in a game)
+    /// has to come up for the app, and the Tab or the Return that ended it must not.
+    mutating func keyUp(code: Int64) -> Bool {
+        swallowedKeys.remove(code) != nil
+    }
+
+    private mutating func press(_ code: Int64, hasModifier: Bool, backward: Bool,
+                                isRepeat: Bool) -> (isOurs: Bool, order: Order?) {
         // Summon or step with the modifier's Tab, which is always swallowed.
         if code == AltTabKeys.tab && hasModifier {
             if isRepeat { return (true, nil) }

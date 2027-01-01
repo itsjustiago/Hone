@@ -415,9 +415,14 @@ own (`EventTapThread`), and an ordinary key never waits for Hone's interface, ho
   `MainRelay`. ⌥Tab is swallowed and counts as an open switcher at once; if there was
   nothing to switch between, the main thread says so with the number of that session, so it
   can't close a newer one.
-- **Only a key that can be a Windows shortcut waits** (⌘Q, ⌥ + arrows, ⌘X, ⌘V and F2 in the
-  Finder, a click on a window's traffic lights), and not for long: the main thread has
-  100 ms to take it, or it goes to the app as it was typed and is not looked at again.
+- **⌘Q is held there too**, without asking: the main thread gets the time it went down and
+  the time it came up, so however late it hears of them a short press never quits.
+- **Only a key that can be another Windows shortcut waits** (⌥ + arrows, ⌘X, ⌘V and F2 in the
+  Finder, a click on a window's traffic lights), and not for long: the main thread has 0.4 s
+  to take it, or it goes to the app as it was typed and is not looked at again, and then
+  0.4 s to answer. What a later answer types is sent straight to the app.
+- **What is typed right after a switch waits for it**, 0.3 s at most in all, or it would land
+  in the window being left.
 
 ### How the keyboard tools work under secure input
 

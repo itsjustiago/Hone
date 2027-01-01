@@ -113,4 +113,41 @@ final class AltTabMachineTests: XCTestCase {
         XCTAssertFalse(press(AltTabKeys.tab, .maskCommand).isOurs)
         XCTAssertTrue(press(AltTabKeys.tab, .maskControl).isOurs)
     }
+
+    // MARK: Key-ups
+
+    func testOnlyAKeyTheAppNeverGotIsKeptFromComingUp() {
+        XCTAssertFalse(press(0x0D, []).isOurs) // W, down since before the session
+        _ = press(AltTabKeys.tab)
+        XCTAssertTrue(press(0x00).isOurs) // A, eaten by it
+        XCTAssertFalse(machine.keyUp(code: 0x0D), "the app has it down")
+        XCTAssertTrue(machine.keyUp(code: 0x00))
+        XCTAssertFalse(machine.keyUp(code: 0x00), "only the one")
+    }
+
+    func testTheKeyThatEndsTheSessionStaysEatenUntilItIsUp() {
+        _ = press(AltTabKeys.tab)
+        XCTAssertTrue(press(AltTabKeys.return).isOurs)
+        XCTAssertFalse(machine.isActive)
+        XCTAssertTrue(machine.keyUp(code: AltTabKeys.return))
+        XCTAssertTrue(machine.keyUp(code: AltTabKeys.tab), "let go after the modifier")
+    }
+
+    func testAPressTheAppGetsIsOwedItsKeyUp() {
+        _ = press(AltTabKeys.tab) // its key-up never comes
+        _ = machine.modifiersChanged([])
+        XCTAssertFalse(press(AltTabKeys.tab, []).isOurs)
+        XCTAssertFalse(machine.keyUp(code: AltTabKeys.tab))
+
+        XCTAssertFalse(press(0x0D, []).isOurs)
+        _ = press(AltTabKeys.tab)
+        XCTAssertTrue(press(0x0D, isRepeat: true).isOurs)
+        XCTAssertFalse(machine.keyUp(code: 0x0D), "eating its repeats doesn't take the press back")
+    }
+
+    func testAnInterruptionForgetsWhatWasDown() {
+        _ = press(AltTabKeys.tab)
+        machine.interrupted()
+        XCTAssertFalse(machine.keyUp(code: AltTabKeys.tab))
+    }
 }
