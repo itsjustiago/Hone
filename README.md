@@ -406,7 +406,8 @@ reaches the apps as ⌘. The pane says so when a destination is ⌃ or ⌘ and K
 
 macOS holds every key an active tap listens to until the tap answers, with the mouse
 waiting behind it. So Key Swap, Alt-Tab and Windows Shortcuts answer on a thread of their
-own (`EventTapThread`), and an ordinary key never waits for Hone's interface, however busy:
+own (`EventTapThread`), and an ordinary key never waits for Hone's interface, however busy.
+The exception is Scroll (off by default), whose tap still answers on the main thread:
 
 - **What is needed to answer is kept there**, under a lock, and the main thread tells it of
   every change: the app in front, the exceptions, the switches, the swap in the HID mapping
