@@ -31,8 +31,10 @@ final class KeySwapModule: HoneModule {
 
     init() {
         let settings = KeySwapSettings()
+        let tap = KeySwapTap(settings: settings)
+        settings.onChange = { [weak tap] in tap?.exceptionsChanged() }
         self.settings = settings
-        self.tap = KeySwapTap(settings: settings)
+        self.tap = tap
         isEnabled = ModuleDefaults.isEnabled("keySwap", default: false)
     }
 

@@ -99,6 +99,63 @@ enum WindowShortcutRules {
         return bundleID != finderBundleID && !exceptions.contains(bundleID)
     }
 
+    /// What decides whether a key is a shortcut, besides the key itself.
+    struct Context: Equatable {
+        var finderCutPaste = false
+        var f2Rename = false
+        var mouseButtons = false
+        var holdToQuit = false
+        var snapWindows = false
+        var greenButtonMaximizes = false
+        var quitExceptions: [String] = []
+        var snapExceptions: [String] = []
+        /// The app in front.
+        var frontBundleID: String?
+        var frontPID: pid_t = 0
+        /// There are files cut in the Finder, waiting for a paste.
+        var isCutting = false
+    }
+
+    enum Shortcut: Equatable {
+        case quit
+        case snap(WindowSnap.Key)
+        case cut, paste, rename
+    }
+
+    /// The shortcut a key press would be, going by the key, the switches and the app in
+    /// front. Whether it can be done (the Finder is not editing a name, there is a window to
+    /// move) takes asking other apps, and is not looked at here.
+    static func shortcut(code: Int64, flags: CGEventFlags, in context: Context) -> Shortcut? {
+        if context.holdToQuit, code == keyQ {
+            let isOurs = isPlainCommand(flags)
+                && holdToQuitApplies(bundleID: context.frontBundleID, exceptions: context.quitExceptions)
+            return isOurs ? .quit : nil
+        }
+
+        // ⌥ + arrows snap the focused window. Before the Finder guard below: they
+        // work in every app.
+        if context.snapWindows, let key = snapKey(code: code, flags: flags),
+           snapApplies(bundleID: context.frontBundleID, exceptions: context.snapExceptions) {
+            return .snap(key)
+        }
+
+        guard context.frontBundleID == finderBundleID else { return nil }
+
+        if context.finderCutPaste, isPlainCommand(flags) {
+            if code == keyX { return .cut }
+            // Nothing cut: an ordinary paste.
+            if code == keyV, context.isCutting { return .paste }
+        }
+
+        // With nothing selected Return does nothing in the Finder, just like F2 on
+        // its own, so there is no need to read the selection. On a Mac keyboard F2
+        // without fn is the brightness key — a system event, not a keyDown — and
+        // never gets here; that is expected.
+        if context.f2Rename, code == keyF2, hasNoModifiers(flags) { return .rename }
+
+        return nil
+    }
+
     enum NavDirection { case back, forward }
 
     /// Virtual machines and remote desktops: whatever is typed or clicked there is

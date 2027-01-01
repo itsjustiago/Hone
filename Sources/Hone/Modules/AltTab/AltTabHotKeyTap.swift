@@ -1,5 +1,6 @@
 import CoreGraphics
 import AppKit
+import os
 
 /// Virtual key codes the switcher listens to (US layout, layout-independent for these keys).
 enum AltTabKeys {
@@ -16,7 +17,7 @@ enum AltTabKeys {
     static let navigation = [esc, `return`, keypadEnter, left, right, down, up]
 
     /// Q, W, H, M: with the modifier they quit, close, hide or minimize an app, and the open
-    /// switcher eats them (`handleKey`). Only the hotkeys need them listed; the tap sees all.
+    /// switcher eats them (`AltTabMachine.keyDown`). Only the hotkeys need them listed; the tap sees all.
     static let swallowed: [Int64] = [0x0C, 0x0D, 0x04, 0x2E]
 }
 
@@ -27,9 +28,12 @@ enum AltTabKeys {
 /// the app underneath. Releasing the modifier commits the highlighted window.
 /// Every other key passes through untouched until the switcher is summoned.
 ///
+/// The keys are answered on the taps' thread by `AltTabFilter`; this is the main thread's
+/// half, which installs the tap and carries out what the keys ask for, one after the other.
+///
 /// While an app holds secure input the tap gets no key presses, only modifier changes:
-/// `SecureInputFallback` hands the same keys over as hotkeys, and both go through
-/// `handleKey`.
+/// `SecureInputFallback` hands the same keys over as hotkeys, and both go through the same
+/// `AltTabMachine`.
 ///
 /// Like `KeyboardBlocker`, the tap lives only as long as the process — if Hone
 /// quits while a switch is in flight the OS tears it down and input is restored.
@@ -46,28 +50,37 @@ final class AltTabHotKeyTap {
     var onCancel: (() -> Void)?
 
     /// The activation modifier's flag; updated from settings before `start()`.
-    var modifierFlag: CGEventFlags = .maskAlternate
+    var modifierFlag: CGEventFlags = .maskAlternate {
+        didSet { filter.setModifier(modifierFlag) }
+    }
 
-    private let fallback: SecureInputFallback
-    private var tap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
+    fileprivate let fallback: SecureInputFallback
+    private let relay: MainRelay
+    private var tap: EventTap?
     private(set) var isRunning = false
 
+    /// What answers the keys. A new one each time the tap stops: whatever the old one still
+    /// had to say is then about nothing (see `AltTabFilter.tell`).
+    private(set) var filter: AltTabFilter
+
+    /// The session the switcher is really open in, as opposed to the one the keys are in.
+    private var openSession: Int?
+
     /// Whether a switch is currently in progress (the tap is modal).
-    private(set) var isActive = false {
-        didSet { if oldValue != isActive { fallback.setNeedsUpdate() } }
+    var isActive: Bool { filter.isActive }
+
+    init(fallback: SecureInputFallback? = nil, relay: MainRelay = .shared) {
+        let fallback = fallback ?? .shared
+        self.fallback = fallback
+        self.relay = relay
+        filter = AltTabFilter(relay: relay, clock: fallback.clock)
+        prepareFilter()
     }
 
-    /// The modifiers on the last change that got here; `nil` when one may have been missed.
-    private var lastFlags: CGEventFlags?
-
-    /// The modifier as it comes on the events (see `SecureInputHotKeys.effectiveModifier`).
-    private var eventModifier: CGEventFlags {
-        SecureInputHotKeys.effectiveModifier(modifierFlag, swapped: fallback.isSwappedInHID)
-    }
-
-    init(fallback: SecureInputFallback? = nil) {
-        self.fallback = fallback ?? .shared
+    private func prepareFilter() {
+        filter.owner = self
+        filter.setModifier(modifierFlag)
+        hidSwapChanged()
     }
 
     /// Installs and enables the tap. Returns `false` if the OS refused — almost
@@ -76,125 +89,69 @@ final class AltTabHotKeyTap {
     func start() -> Bool {
         guard !isRunning else { return true }
 
+        // Before the tap, which starts answering right away on its own thread.
+        hidSwapChanged()
+
         let mask: CGEventMask =
             (1 << CGEventType.keyDown.rawValue) |
             (1 << CGEventType.keyUp.rawValue) |
             (1 << CGEventType.flagsChanged.rawValue)
 
-        guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: mask,
-            callback: altTabTapCallback,
-            userInfo: Unmanaged.passUnretained(self).toOpaque()
-        ) else {
-            return false
-        }
+        tap = EventTap(place: .headInsertEventTap, events: mask,
+                       onInterruption: { [filter] in filter.interrupted() },
+                       handler: { [filter] _, type, event in filter.handle(type: type, event: event) })
+        guard tap != nil else { return false }
 
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
-
-        self.tap = tap
-        self.runLoopSource = source
-        self.isRunning = true
+        isRunning = true
         fallback.attach(altTab: self)
         return true
     }
 
     /// End the modal session from the outside (e.g. the mouse committed a pick),
     /// so a still-held modifier releasing later doesn't fire a second commit.
+    /// Only the one that is open: a newer one may already be on its way.
     func endSession() {
-        isActive = false
+        guard let session = openSession else { return }
+        openSession = nil
+        filter.end(session: session)
     }
 
     func stop() {
         guard isRunning else { return }
         fallback.detach(altTab: self)
-        if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
-        if let source = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, .commonModes)
-        }
+        tap?.remove()
         tap = nil
-        runLoopSource = nil
         isRunning = false
-        isActive = false
-        lastFlags = nil
+        openSession = nil
+        filter = AltTabFilter(relay: relay, clock: fallback.clock)
+        prepareFilter()
     }
 
-    /// Called from the C callback (already on the main thread). Returns `nil` to
-    /// swallow the event, or the event itself to let it through.
-    func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
-        // The system disables a slow / interrupted tap and tells us via these.
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
-            lastFlags = nil
-            return Unmanaged.passUnretained(event)
-        }
-
-        switch type {
-        case .flagsChanged:
-            // The modifier lifting is the "commit" gesture. Never swallow flag
-            // changes — other modifiers must keep working normally.
-            lastFlags = event.flags
-            fallback.modifiersChanged(event.flags)
-            if isActive && !event.flags.contains(eventModifier) {
-                isActive = false
-                onCommit?()
+    /// Carries out what a key asked for. Only for the session that is open: the ones after a
+    /// summon that opened nothing, or after the mouse ended it, have nothing to act on.
+    fileprivate func carryOut(_ order: AltTabMachine.Order) {
+        if case let .activate(backward) = order.command {
+            if onActivate?(backward) == true {
+                openSession = order.session
+            } else {
+                filter.end(session: order.session)
             }
-            return Unmanaged.passUnretained(event)
-
-        case .keyDown:
-            let code = event.getIntegerValueField(.keyboardEventKeycode)
-            let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
-            let isOurs = handleKey(code: code, hasModifier: event.flags.contains(eventModifier),
-                                   backward: event.flags.contains(.maskShift), isRepeat: isRepeat)
-            if isOurs { fallback.tapHandled(code: code) }
-            return isOurs ? nil : Unmanaged.passUnretained(event)
-
-        case .keyUp:
-            // Swallow key-ups while modal so a released Tab/arrow can't reach the app.
-            return isActive ? nil : Unmanaged.passUnretained(event)
-
-        default:
-            return Unmanaged.passUnretained(event)
-        }
-    }
-
-    /// One key press, from the tap or from a hotkey. Returns `true` when it was the
-    /// switcher's, so the app must not get it.
-    private func handleKey(code: Int64, hasModifier: Bool, backward: Bool, isRepeat: Bool) -> Bool {
-        // Summon or step with the modifier's Tab.
-        if code == AltTabKeys.tab && hasModifier {
-            if !isRepeat {
-                if isActive {
-                    onStep?(backward)
-                } else if onActivate?(backward) == true {
-                    isActive = true
-                }
-            }
-            return true // always swallow the modifier-Tab
+            return
         }
 
-        // While open the tap is modal: nav keys drive it, everything else is
-        // eaten so nothing leaks into the app being switched away from.
-        guard isActive else { return false }
-        switch code {
-        case AltTabKeys.esc:
-            isActive = false
-            onCancel?()
-        case AltTabKeys.return, AltTabKeys.keypadEnter:
-            isActive = false
-            onCommit?()
-        case AltTabKeys.right, AltTabKeys.down:
-            if !isRepeat { onStep?(false) }
-        case AltTabKeys.left, AltTabKeys.up:
-            if !isRepeat { onStep?(true) }
-        default:
+        guard openSession == order.session else { return }
+        switch order.command {
+        case .activate:
             break
+        case .step(let backward):
+            onStep?(backward)
+        case .commit:
+            openSession = nil
+            onCommit?()
+        case .cancel:
+            openSession = nil
+            onCancel?()
         }
-        return true
     }
 }
 
@@ -205,8 +162,12 @@ extension AltTabHotKeyTap: SecureInputAltTabClient {
         SecureInputHotKeys.AltTab(modifier: modifierFlag, isOpen: isActive)
     }
 
+    func hidSwapChanged() {
+        filter.setSwappedInHID(fallback.isSwappedInHID)
+    }
+
     func hotKeyPressed(code: Int64, backward: Bool) {
-        _ = handleKey(code: code, hasModifier: true, backward: backward, isRepeat: false)
+        filter.hotKeyDown(code: code, backward: backward)
         commitIfReleased()
     }
 
@@ -215,11 +176,10 @@ extension AltTabHotKeyTap: SecureInputAltTabClient {
     /// then open and stay. The last change seen and the key itself both have to say it is
     /// up: one stale reading must not close a switcher that is being held open.
     func commitIfReleased() {
-        guard isActive, lastFlags?.contains(eventModifier) != true,
-              !fallback.isAnyKeyDown(Self.keyCodes(for: eventModifier))
+        guard let held = filter.sessionWithModifierUp,
+              !fallback.isAnyKeyDown(Self.keyCodes(for: held.modifier))
         else { return }
-        isActive = false
-        onCommit?()
+        filter.commit(session: held.session)
     }
 
     private static func keyCodes(for modifier: CGEventFlags) -> [CGKeyCode] {
@@ -231,17 +191,143 @@ extension AltTabHotKeyTap: SecureInputAltTabClient {
     }
 }
 
-/// C-compatible tap callback. Runs on the main run loop (where the source was
-/// added), so it can re-enter the main-actor-isolated handler safely.
-private func altTabTapCallback(
-    proxy: CGEventTapProxy,
-    type: CGEventType,
-    event: CGEvent,
-    userInfo: UnsafeMutableRawPointer?
-) -> Unmanaged<CGEvent>? {
-    guard let userInfo else { return Unmanaged.passUnretained(event) }
-    let tap = Unmanaged<AltTabHotKeyTap>.fromOpaque(userInfo).takeUnretainedValue()
-    return MainActor.assumeIsolated {
-        tap.handle(type: type, event: event)
+// MARK: - The taps' thread
+
+/// The machine behind a lock, so the taps' thread answers a key at once and the main thread
+/// (hotkeys, the mouse, the settings) can move it too. What follows from a key is left for the
+/// main thread, in the order it happened.
+///
+/// The one key that does wait is what is typed right after a switch, while the main thread is
+/// still making it: let go at once, it would land in the window being left.
+final class AltTabFilter: @unchecked Sendable {
+    /// How long a switch can hold back what is typed after it, counting from the switch and
+    /// not from each key.
+    static let switchLimit: TimeInterval = 0.3
+
+    /// A switch asked for and not made yet.
+    private final class Switch: Sendable {
+        let deadline = DispatchTime.now() + AltTabFilter.switchLimit
+        let isMade = DispatchSemaphore(value: 0)
+    }
+
+    private let machine = OSAllocatedUnfairLock(initialState: AltTabMachine())
+    /// The last one asked for: the main thread makes them in order.
+    private let pendingSwitch = OSAllocatedUnfairLock<Switch?>(initialState: nil)
+    private let relay: MainRelay
+    private let clock: () -> TimeInterval
+    /// Set before the tap is installed and only followed on the main thread.
+    fileprivate weak var owner: AltTabHotKeyTap?
+
+    init(relay: MainRelay, clock: @escaping () -> TimeInterval) {
+        self.relay = relay
+        self.clock = clock
+    }
+
+    var isActive: Bool { machine.withLock { $0.isActive } }
+
+    /// The session in progress and its modifier, if nothing seen so far says it is down.
+    var sessionWithModifierUp: (session: Int, modifier: CGEventFlags)? {
+        machine.withLock { machine in
+            machine.sessionWithModifierUp.map { ($0, machine.eventModifier) }
+        }
+    }
+
+    func setModifier(_ modifier: CGEventFlags) { machine.withLock { $0.modifier = modifier } }
+    func setSwappedInHID(_ isSwapped: Bool) { machine.withLock { $0.isSwappedInHID = isSwapped } }
+
+    /// Returns `nil` to swallow the event, or the event itself to let it through.
+    func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        switch type {
+        case .flagsChanged:
+            // Never swallow flag changes — other modifiers must keep working normally.
+            let flags = event.flags
+            move { machine in
+                tell { $0.fallback.modifiersChanged(flags) }
+                return ((), machine.modifiersChanged(flags))
+            }
+            return Unmanaged.passUnretained(event)
+
+        case .keyDown:
+            let time = clock()
+            let code = event.getIntegerValueField(.keyboardEventKeycode)
+            let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+            let flags = event.flags
+            let isOurs = move { machine in
+                let (isOurs, order) = machine.keyDown(code: code, hasModifier: flags.contains(machine.eventModifier),
+                                                      backward: flags.contains(.maskShift), isRepeat: isRepeat)
+                if isOurs { tell { $0.fallback.tapHandled(code: code, at: time) } }
+                return (isOurs, order)
+            }
+            if isOurs { return nil }
+            waitForSwitch()
+            return Unmanaged.passUnretained(event)
+
+        case .keyUp:
+            // A released Tab or arrow can't reach the app, which never saw it pressed.
+            let code = event.getIntegerValueField(.keyboardEventKeycode)
+            return machine.withLock { $0.keyUp(code: code) } ? nil : Unmanaged.passUnretained(event)
+
+        default:
+            return Unmanaged.passUnretained(event)
+        }
+    }
+
+    /// The system had the tap off for a moment.
+    func interrupted() { machine.withLock { $0.interrupted() } }
+
+    func hotKeyDown(code: Int64, backward: Bool) {
+        move { ((), $0.keyDown(code: code, hasModifier: true, backward: backward, isRepeat: false).order) }
+    }
+
+    func commit(session: Int) { move { ((), $0.commit(session: session)) } }
+
+    func end(session: Int) {
+        move { machine in
+            machine.end(session: session)
+            return ((), nil)
+        }
+    }
+
+    /// Changes the machine and takes the place of what follows in the main thread's line while
+    /// still holding the lock, so two threads can't leave it out of order.
+    private func move<Answer>(_ change: (inout AltTabMachine) -> (Answer, AltTabMachine.Order?)) -> Answer {
+        let answer = machine.withLockUnchecked { machine in
+            let wasActive = machine.isActive
+            let (answer, order) = change(&machine)
+            // Which keys have to be hotkeys depends on it.
+            if machine.isActive != wasActive { tell { $0.fallback.setNeedsUpdate() } }
+            if let order { give(order) }
+            return answer
+        }
+        relay.flush()
+        return answer
+    }
+
+    private func give(_ order: AltTabMachine.Order) {
+        guard order.command == .commit else { return tell { $0.carryOut(order) } }
+        let pending = Switch()
+        pendingSwitch.withLock { $0 = pending }
+        tell({ $0.carryOut(order) }, finally: { [pendingSwitch] in
+            pendingSwitch.withLock { if $0 === pending { $0 = nil } }
+            pending.isMade.signal()
+        })
+    }
+
+    /// Nothing to wait for, nearly always. With no lock held, and never past the limit: the
+    /// main thread may be busy, or taking this very tap out.
+    private func waitForSwitch() {
+        guard let pending = pendingSwitch.withLock({ $0 }) else { return }
+        _ = pending.isMade.wait(timeout: pending.deadline)
+    }
+
+    /// Work for the main thread, dropped if the tap was stopped before it got there. `finally`
+    /// comes after it either way.
+    private func tell(_ work: @escaping @MainActor (AltTabHotKeyTap) -> Void,
+                      finally done: @escaping () -> Void = {}) {
+        relay.enqueue { [weak self] in
+            defer { done() }
+            guard let self, let owner, owner.filter === self else { return }
+            work(owner)
+        }
     }
 }

@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import HoneDesign
+import os
 
 /// The one event tap behind Windows Shortcuts. It listens only to what the
 /// switches that are on need, and installs nothing when they are all off.
@@ -12,14 +13,18 @@ import HoneDesign
 /// ⌘], a held ⌘Q as one ⌘Q after 0.6 s).
 ///
 /// While an app holds secure input the tap gets no key presses. `SecureInputFallback` hands
-/// the same combinations over as hotkeys, and both go through `handleKey`; the only
-/// difference is where a rewritten key is sent (`KeyOutlet`).
+/// the same combinations over as hotkeys, and both go through `WindowsShortcutsGate` and
+/// `perform`; the only difference is where a rewritten key is sent (`KeyOutlet`).
+///
+/// Events are answered on the taps' thread by `WindowsShortcutsFilter`, which only comes here,
+/// to the main thread, with a key that can be a shortcut. It holds ⌘Q by itself and says when
+/// it went down and came up; the card, the timer and the quit are done here.
 ///
 /// The two window ones are not: ⌥ + arrows and a click on a window's green button
 /// are swallowed and `WindowSnapper` moves the window instead.
 @MainActor
 final class WindowsShortcutsTap {
-    private typealias Rules = WindowShortcutRules
+    fileprivate typealias Rules = WindowShortcutRules
 
     /// Everything outside the process that the key handling reads, so tests can stand in for it.
     struct Environment {
@@ -35,6 +40,8 @@ final class WindowsShortcutsTap {
         var icon: (pid_t) -> NSImage?
         /// A fresh ⌘Q at the HID level, as Clippy pastes.
         var postQuitToSystem: () -> Void
+        /// A click there can be on a window's green button. Called on the taps' thread.
+        var isTrafficLightClick: (CGPoint) -> Bool = { WindowSnapper.isTrafficLightClick(at: $0) }
 
         static let system = Environment(
             now: { ProcessInfo.processInfo.systemUptime },
@@ -62,54 +69,65 @@ final class WindowsShortcutsTap {
     }
 
     private let settings: WindowsShortcutsSettings
-    private let fallback: SecureInputFallback
+    fileprivate let fallback: SecureInputFallback
+    private let relay: MainRelay
     private let environment: Environment
     private let hud: any QuitHoldDisplay
     private let snapper: any WindowSnapping
     private let tint = VibeToolColor.windowsShortcuts
 
-    private var tap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
+    private var tap: EventTap?
     private var activationObserver: NSObjectProtocol?
 
     /// Whether the module is on. Kept apart from `tap` because the tap comes and
     /// goes as switches change, and can be missing altogether (no permission yet).
     private var wanted = false
 
+    /// What answers the events. A new one each time the tap goes: it starts with nothing
+    /// swallowed or held, and whatever the old one still had to say is dropped.
+    private(set) var filter: WindowsShortcutsFilter
+
     /// The frontmost app, kept up to date by the activation observer. Asking
     /// `NSWorkspace` inside the callback would be an IPC round-trip per keystroke —
     /// slow enough for the OS to kill the tap by timeout.
     private var frontmostBundleID: String?
-    private var frontmostPID: pid_t = 0
+    fileprivate var frontmostPID: pid_t = 0
 
     private var cutTracker = FinderCutTracker() {
         // ⌘V is only a hotkey while there is a cut to paste.
-        didSet { if (oldValue.phase == .idle) != (cutTracker.phase == .idle) { fallback.setNeedsUpdate() } }
+        didSet {
+            guard (oldValue.phase == .idle) != (cutTracker.phase == .idle) else { return }
+            fallback.setNeedsUpdate()
+            publish()
+        }
     }
     private var quit = QuitHold()
-    /// The hold in progress came from a hotkey, so its release will too.
-    private var quitIsFromHotKey = false
-    /// The app a hold started in; the quit is dropped if another one is in front
-    /// by the time it fires.
-    private var quitTargetPID: pid_t?
-    /// The Dock's ⌘Tab switcher is open: a Q there quits the app picked in it.
-    private var commandTabOpen = false
+    /// The hold `quit` is about.
+    private var heldQuit: HeldQuit?
 
-    /// Keys whose press was swallowed: their repeats and their key-up go too, so
-    /// the app never sees half a press. A set, because a held ⌘Q can overlap with
-    /// another swallowed key.
-    private var swallowedKeys: Set<Int64> = []
-    /// Same for mouse buttons: the up of a click whose down was swallowed.
-    private var swallowedButtons: Set<Int64> = []
+    fileprivate struct HeldQuit {
+        /// As the gate counts them.
+        let number: Int
+        /// The app it started in; the quit is dropped if another one is in front by the time
+        /// it fires.
+        let pid: pid_t
+        /// It came from a hotkey, so its release will too.
+        let isFromHotKey: Bool
+    }
 
     init(settings: WindowsShortcutsSettings, fallback: SecureInputFallback? = nil,
-         environment: Environment = .system, hud: (any QuitHoldDisplay)? = nil,
-         snapper: (any WindowSnapping)? = nil) {
+         relay: MainRelay = .shared, environment: Environment = .system,
+         hud: (any QuitHoldDisplay)? = nil, snapper: (any WindowSnapping)? = nil) {
+        let fallback = fallback ?? .shared
         self.settings = settings
-        self.fallback = fallback ?? .shared
+        self.fallback = fallback
+        self.relay = relay
         self.environment = environment
         self.hud = hud ?? QuitHoldHUD()
         self.snapper = snapper ?? WindowSnapper()
+        filter = WindowsShortcutsFilter(relay: relay, clock: fallback.clock,
+                                        isTrafficLightClick: environment.isTrafficLightClick)
+        filter.owner = self
     }
 
     func start() {
@@ -130,6 +148,23 @@ final class WindowsShortcutsTap {
         install()
     }
 
+    /// An app went into a list of exceptions or came out of it.
+    func exceptionsChanged() { publish() }
+
+    /// What the rules go by, as it is now.
+    private var context: Rules.Context {
+        Rules.Context(finderCutPaste: settings.finderCutPaste, f2Rename: settings.f2Rename,
+                      mouseButtons: settings.mouseButtons, holdToQuit: settings.holdToQuit,
+                      snapWindows: settings.snapWindows,
+                      greenButtonMaximizes: settings.greenButtonMaximizes,
+                      quitExceptions: settings.quitExceptions, snapExceptions: settings.snapExceptions,
+                      frontBundleID: frontmostBundleID, frontPID: frontmostPID,
+                      isCutting: cutTracker.phase != .idle)
+    }
+
+    /// The filter goes by a copy, on its own thread: it has to be told of every change.
+    private func publish() { filter.setContext(context) }
+
     // MARK: - Install
 
     private func install() {
@@ -143,29 +178,20 @@ final class WindowsShortcutsTap {
                                    greenButton: settings.greenButtonMaximizes)
         guard mask != 0 else { return }
 
+        // Before the tap, which starts answering right away on its own thread.
+        let front = NSWorkspace.shared.frontmostApplication
+        frontmostChanged(bundleID: front?.bundleIdentifier, pid: front?.processIdentifier ?? 0)
+
         // Tail-append runs after the head-insert taps Hone has elsewhere (Key Swap,
         // Alt-Tab), so this one sees what the apps are about to see: with the swap
         // on, a physical ⌃X has already become ⌘X by the time it gets here.
-        guard let port = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .tailAppendEventTap,
-            options: .defaultTap,
-            eventsOfInterest: mask,
-            callback: windowsShortcutsTapCallback,
-            userInfo: Unmanaged.passUnretained(self).toOpaque()
-        ) else {
-            return // almost always missing Accessibility permission
-        }
+        tap = EventTap(place: .tailAppendEventTap, events: mask,
+                       onInterruption: { [filter] in filter.interrupted() },
+                       handler: { [filter] proxy, type, event in
+                           filter.handle(type: type, event: event, outlet: .tap(proxy))
+                       })
+        guard tap != nil else { return } // almost always missing Accessibility permission
 
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
-        CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
-        CGEvent.tapEnable(tap: port, enable: true)
-        tap = port
-        runLoopSource = source
-
-        let front = NSWorkspace.shared.frontmostApplication
-        frontmostBundleID = front?.bundleIdentifier
-        frontmostPID = front?.processIdentifier ?? 0
         activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
@@ -183,151 +209,65 @@ final class WindowsShortcutsTap {
     func frontmostChanged(bundleID: String?, pid: pid_t) {
         frontmostBundleID = bundleID
         frontmostPID = pid
+        publish()
     }
 
     private func uninstall() {
         fallback.detach(shortcuts: self)
-        if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
-        if let source = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, .commonModes)
-        }
-        if let tap { CFMachPortInvalidate(tap) }
+        tap?.remove()
         if let activationObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
         }
         tap = nil
-        runLoopSource = nil
         activationObserver = nil
         frontmostBundleID = nil
         frontmostPID = 0
 
-        cancelQuitHold()
-        swallowedKeys.removeAll()
-        swallowedButtons.removeAll()
-        cutTracker = FinderCutTracker()
-    }
-
-    /// Drops a hold in progress and its HUD. Keys already swallowed stay swallowed
-    /// until they come up, so a Q that is still down can't leak out as a ⌘Q.
-    private func cancelQuitHold() {
         quit = QuitHold()
-        quitTargetPID = nil
-        commandTabOpen = false
+        heldQuit = nil
         hud.hide()
+        cutTracker = FinderCutTracker()
+        filter = WindowsShortcutsFilter(relay: relay, clock: fallback.clock,
+                                        isTrafficLightClick: environment.isTrafficLightClick)
+        filter.owner = self
     }
 
-    // MARK: - Events
+    // MARK: - Shortcuts
 
-    /// Called from the C tap callback (already on the main thread).
-    fileprivate func handle(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
-        // The system disables a slow/interrupted tap and tells us via these types.
-        // Releases may have been missed meanwhile, so a hold can't be trusted.
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
-            cancelQuitHold()
-            // A click cut in half: its up must not be swallowed on its own, or the
-            // app would think the button is still down.
-            swallowedButtons.remove(Self.leftButton)
-            return Unmanaged.passUnretained(event)
+    /// A key that can be this shortcut, from the tap or from a hotkey. Returns `true` when it
+    /// was ours, so the app must not get it; `outlet` is where what it becomes is sent.
+    fileprivate func perform(_ shortcut: Rules.Shortcut, code: Int64, flags: CGEventFlags,
+                             via outlet: KeyOutlet) -> Bool {
+        // The app in front or a switch may have changed while the key was on its way here.
+        guard Rules.shortcut(code: code, flags: flags, in: context) == shortcut else { return false }
+
+        let isOurs: Bool
+        switch shortcut {
+        case .quit:
+            return false // the gate holds it without asking
+        case .snap(let key):
+            isOurs = snapper.snapFocusedWindow(key, pid: frontmostPID)
+        case .cut:
+            isOurs = handleFinderCut(via: outlet)
+        case .paste:
+            isOurs = handleFinderPaste(via: outlet)
+        case .rename:
+            isOurs = !environment.isEditingText(frontmostPID)
+            if isOurs { outlet.press(Rules.keyReturn, []) }
         }
-
-        let swallow: Bool
-        switch type {
-        case .keyDown, .keyUp:
-            // Only physical keys. An event another process posted — Clippy pasting
-            // with ⌘V, a launcher replaying a shortcut, our own ⌘Q — means "run
-            // this", not "the user pressed it". Hardware events carry source pid 0.
-            guard event.getIntegerValueField(.eventSourceUnixProcessID) == 0 else {
-                return Unmanaged.passUnretained(event)
-            }
-            let code = event.getIntegerValueField(.keyboardEventKeycode)
-            let isDown = type == .keyDown
-            swallow = handleKey(code: code, isDown: isDown,
-                                isRepeat: isDown && event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
-                                flags: event.flags, via: .tap(proxy))
-            if swallow, isDown { fallback.tapHandled(code: code) }
-        case .flagsChanged:
-            if event.getIntegerValueField(.eventSourceUnixProcessID) == 0 {
-                handleModifiers(event.flags)
-            }
-            swallow = false // modifiers always go through
-        case .otherMouseDown, .otherMouseUp:
-            swallow = handleMouse(proxy: proxy, type: type, event: event)
-        case .leftMouseDown, .leftMouseUp:
-            swallow = handleLeftClick(type: type, event: event)
-        default:
-            swallow = false
-        }
-        return swallow ? nil : Unmanaged.passUnretained(event)
-    }
-
-    /// One key event, from the tap or from a hotkey. Returns `true` when it was ours, so the
-    /// app must not get it; `outlet` is where what it becomes is sent.
-    private func handleKey(code: Int64, isDown: Bool, isRepeat: Bool, flags: CGEventFlags,
-                           via outlet: KeyOutlet, isHotKey: Bool = false) -> Bool {
-        let now = environment.now()
-
-        // A key whose press was swallowed: its repeats and its release go too.
-        // A fresh press means the release was missed, so it is handled as new.
-        if swallowedKeys.contains(code) {
-            if isRepeat { return true }
-            swallowedKeys.remove(code)
-            if !isDown {
-                if code == Rules.keyQ, quit.release() { hud.hide() }
-                return true
-            }
-        }
-
-        if isDown, code == Rules.keyTab, flags.contains(.maskCommand) {
-            commandTabOpen = true
-        }
-
-        if settings.holdToQuit, code == Rules.keyQ {
-            return handleQuitKey(isDown: isDown, isRepeat: isRepeat, flags: flags, now: now, isHotKey: isHotKey)
-        }
-
-        // ⌥ + arrows snap the focused window. Before the Finder guard below: they
-        // work in every app. A repeat that wasn't already swallowed above was never
-        // ours (the first press passed), so it passes as well.
-        if settings.snapWindows, isDown, !isRepeat,
-           let snapKey = Rules.snapKey(code: code, flags: flags),
-           Rules.snapApplies(bundleID: frontmostBundleID, exceptions: settings.snapExceptions),
-           snapper.snapFocusedWindow(snapKey, pid: frontmostPID) {
-            swallowedKeys.insert(code)
-            return true
-        }
-
-        guard isDown, !isRepeat, frontmostBundleID == Rules.finderBundleID else { return false }
-
-        if settings.finderCutPaste, Rules.isPlainCommand(flags) {
-            if code == Rules.keyX { return handleFinderCut(via: outlet, now: now) }
-            if code == Rules.keyV { return handleFinderPaste(via: outlet, now: now) }
-        }
-
-        // With nothing selected Return does nothing in the Finder, just like F2 on
-        // its own, so there is no need to read the selection. On a Mac keyboard F2
-        // without fn is the brightness key — a system event, not a keyDown — and
-        // never gets here; that is expected.
-        if settings.f2Rename, code == Rules.keyF2, Rules.hasNoModifiers(flags) {
-            guard !environment.isEditingText(frontmostPID) else { return false }
-            outlet.press(Rules.keyReturn, [])
-            swallowedKeys.insert(code)
-            return true
-        }
-
-        return false
+        if isOurs { filter.take(key: code) }
+        return isOurs
     }
 
     // MARK: Finder cut and move
 
     /// ⌘X becomes ⌘C; the next ⌘V becomes "move here" if the pasteboard still
     /// holds what that ⌘C put there.
-    private func handleFinderCut(via outlet: KeyOutlet, now: TimeInterval) -> Bool {
+    private func handleFinderCut(via outlet: KeyOutlet) -> Bool {
         guard !environment.isEditingText(frontmostPID) else { return false }
 
-        cutTracker.cut(changeCount: environment.pasteboardChangeCount(), at: now)
+        cutTracker.cut(changeCount: environment.pasteboardChangeCount(), at: environment.now())
         outlet.press(Rules.keyC, .maskCommand)
-        swallowedKeys.insert(Rules.keyX)
 
         // Settle the cut early, so a paste long after doesn't depend on timing it.
         for delay in [0.3, FinderCutTracker.copyWindow + 0.05] {
@@ -340,125 +280,76 @@ final class WindowsShortcutsTap {
         cutTracker.observe(changeCount: environment.pasteboardChangeCount(), at: environment.now())
     }
 
-    private func handleFinderPaste(via outlet: KeyOutlet, now: TimeInterval) -> Bool {
-        // Nothing cut: an ordinary paste, and no Accessibility call spent on it.
-        guard cutTracker.phase != .idle,
-              environment.pasteboardHoldsFiles(),
+    private func handleFinderPaste(via outlet: KeyOutlet) -> Bool {
+        guard environment.pasteboardHoldsFiles(),
               !environment.isEditingText(frontmostPID),
-              cutTracker.paste(changeCount: environment.pasteboardChangeCount(), at: now)
+              cutTracker.paste(changeCount: environment.pasteboardChangeCount(), at: environment.now())
         else { return false }
 
         // ⌘⌥V is the Finder's "Move Item Here".
         outlet.press(Rules.keyV, [.maskCommand, .maskAlternate])
-        swallowedKeys.insert(Rules.keyV)
         return true
     }
 
     // MARK: Hold ⌘Q
 
-    private func handleQuitKey(isDown: Bool, isRepeat: Bool, flags: CGEventFlags, now: TimeInterval,
-                               isHotKey: Bool) -> Bool {
-        if isDown {
-            // A hold is on: every Q is part of it, whatever the modifiers.
-            if quit.isActive {
-                swallowedKeys.insert(Rules.keyQ)
-                return true
-            }
-            guard Rules.isPlainCommand(flags), !commandTabOpen,
-                  Rules.holdToQuitApplies(bundleID: frontmostBundleID, exceptions: settings.quitExceptions),
-                  quit.press(isRepeat: isRepeat, at: now)
-            else { return false }
+    /// A ⌘Q went down at `time` and is being held, or was: with the main thread held up, this
+    /// can be told late, and with the Q already up.
+    fileprivate func quitHoldBegan(_ held: HeldQuit, at time: TimeInterval) {
+        _ = quit.release() // the last one is over, or this would be part of it
+        _ = quit.press(isRepeat: false, at: time)
+        heldQuit = held
+        guard filter.isHolding(held.number) else { return } // how it ended is next in line
 
-            quitIsFromHotKey = isHotKey
-            beginQuitHold()
-            swallowedKeys.insert(Rules.keyQ)
-            return true
-        }
+        let left = QuitHold.duration - (environment.now() - time)
+        guard left > 0 else { return checkQuitHold(held.number) }
+        hud.show(icon: environment.icon(held.pid), duration: left, tint: tint)
+        environment.after(left) { [weak self] in self?.checkQuitHold(held.number) }
+    }
 
-        guard quit.isActive else { return false }
+    /// Q came up or ⌘ was let go, at `time`; `nil` when the tap may have missed one of those.
+    fileprivate func quitHoldEnded(_ number: Int, at time: TimeInterval?) {
+        guard heldQuit?.number == number else { return }
+        // Held for long enough, with the main thread too busy to see it happen.
+        if let time, quit.shouldQuit(at: time) { quitHeldApp() }
         if quit.release() { hud.hide() }
-        return true
+        heldQuit = nil
     }
 
-    private func beginQuitHold() {
-        quitTargetPID = frontmostPID
-        hud.show(icon: environment.icon(frontmostPID), duration: QuitHold.duration, tint: tint)
-        environment.after(QuitHold.duration) { [weak self] in self?.checkQuitHold() }
+    private func checkQuitHold(_ number: Int) {
+        // The filter knows first: with the main thread held up, Q can be up already and the
+        // word of it, which says for how long it was held, still on its way here.
+        guard heldQuit?.number == number, filter.isHolding(number),
+              quit.shouldQuit(at: environment.now())
+        else { return }
+        quitHeldApp()
     }
 
-    /// ⌘ let go: the hold is off, fired or not — so a Q release that never arrived
-    /// can't leave the next ⌘Q stuck. A Q still down stays swallowed until it's up.
-    private func handleModifiers(_ flags: CGEventFlags) {
-        guard !flags.contains(.maskCommand) else { return }
-        commandTabOpen = false
-        quitTargetPID = nil
-        if quit.release() { hud.hide() }
-    }
-
-    private func checkQuitHold() {
-        guard quit.shouldQuit(at: environment.now()) else { return }
+    private func quitHeldApp() {
         hud.hide()
-
-        let target = quitTargetPID
-        quitTargetPID = nil
         // The app in front changed while holding: don't quit a different one.
-        guard let target, environment.frontmostPID() == target else { return }
+        guard let heldQuit, environment.frontmostPID() == heldQuit.pid else { return }
         // Secure input came on during a hold the tap started: it would not have seen Q come
         // up, so there is no telling whether it is still held.
-        if !quitIsFromHotKey, fallback.isSecureInputOn() { return }
+        if !heldQuit.isFromHotKey, fallback.isSecureInputOn() { return }
 
         // ⌘Q is a hotkey of ours right now and a press at the HID level would set it off, so
         // it goes straight to the app.
         if fallback.isActive {
-            fallback.outlet(to: target).press(Rules.keyQ, .maskCommand)
+            fallback.outlet(to: heldQuit.pid).press(Rules.keyQ, .maskCommand)
             return
         }
 
         environment.postQuitToSystem()
     }
 
-    // MARK: Mouse side buttons
-
-    private func handleMouse(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent) -> Bool {
-        let button = event.getIntegerValueField(.mouseEventButtonNumber)
-
-        if type == .otherMouseDown {
-            guard settings.mouseButtons,
-                  let direction = Rules.navigation(button: button, bundleID: frontmostBundleID)
-            else { return false }
-            KeyOutlet.tap(proxy).press(direction == .back ? Rules.keyLeftBracket : Rules.keyRightBracket,
-                                       .maskCommand)
-            swallowedButtons.insert(button)
-            return true
-        }
-
-        // The up of a click whose down was swallowed goes too; any other passes.
-        return swallowedButtons.remove(button) != nil
-    }
-
     // MARK: Green button
-
-    private static let leftButton: Int64 = 0
 
     /// A click on a window's green button maximizes instead of opening full screen
     /// (⌥ + click opens it). The down is swallowed so the app never starts the full
     /// screen transition, and the up goes with it.
-    private func handleLeftClick(type: CGEventType, event: CGEvent) -> Bool {
-        // The up of a click whose down was swallowed goes too; any other passes.
-        if type == .leftMouseUp { return swallowedButtons.remove(Self.leftButton) != nil }
-
-        // A fresh down means the last up never came: forget it, so it can't take the
-        // up of this click with it.
-        swallowedButtons.remove(Self.leftButton)
-
-        guard settings.greenButtonMaximizes,
-              event.getIntegerValueField(.eventSourceUnixProcessID) == 0, // a click replayed by a script is not the user's
-              let mode = Rules.greenButtonMode(flags: event.flags),
-              snapper.handleGreenButtonClick(at: event.location, option: mode == .fullScreen)
-        else { return false }
-
-        swallowedButtons.insert(Self.leftButton)
-        return true
+    fileprivate func handleGreenButtonClick(at point: CGPoint, mode: Rules.GreenButtonMode) -> Bool {
+        snapper.handleGreenButtonClick(at: point, option: mode == .fullScreen)
     }
 
     // MARK: Helpers
@@ -480,6 +371,8 @@ final class WindowsShortcutsTap {
         }
         guard let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return false }
         let element = focused as! AXUIElement // checked just above
+        // The deadline is per element: what the app hands back doesn't inherit it.
+        AXUIElementSetMessagingTimeout(element, 0.2)
 
         var role: CFTypeRef?
         switch AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) {
@@ -504,25 +397,210 @@ extension WindowsShortcutsTap: SecureInputShortcutsClient {
     /// Any ⌘V gets here, one Clippy posts included. That is fine: what Clippy pastes is not
     /// what was cut, so it goes on to the Finder as the plain ⌘V it is.
     func hotKeyPressed(code: Int64, flags: CGEventFlags, via outlet: KeyOutlet) -> Bool {
-        handleKey(code: code, isDown: true, isRepeat: false, flags: flags, via: outlet, isHotKey: true)
+        publish() // already on the main thread: no need to go by what it was last told
+        switch filter.key(code: code, isDown: true, isRepeat: false, flags: flags, isHotKey: true) {
+        case .pass: return false
+        case .swallow, .holdQuit: return true
+        case .ask(let shortcut): return perform(shortcut, code: code, flags: flags, via: outlet)
+        }
     }
 
     func hotKeyReleased(code: Int64) {
-        _ = handleKey(code: code, isDown: false, isRepeat: false, flags: [], via: KeyOutlet { _, _ in }, isHotKey: true)
+        _ = filter.key(code: code, isDown: false, isRepeat: false, flags: [], isHotKey: true)
     }
 }
 
-/// C-compatible tap callback. Runs on the main run loop (where the source was
-/// added), so it can safely re-enter the main-actor-isolated handler.
-private func windowsShortcutsTapCallback(
-    proxy: CGEventTapProxy,
-    type: CGEventType,
-    event: CGEvent,
-    userInfo: UnsafeMutableRawPointer?
-) -> Unmanaged<CGEvent>? {
-    guard let userInfo else { return Unmanaged.passUnretained(event) }
-    let tap = Unmanaged<WindowsShortcutsTap>.fromOpaque(userInfo).takeUnretainedValue()
-    return MainActor.assumeIsolated {
-        tap.handle(proxy: proxy, type: type, event: event)
+// MARK: - The taps' thread
+
+/// The gate behind a lock, answering on the taps' thread. An ordinary key or click never
+/// waits for the main thread, and neither does ⌘Q. One that can be another shortcut does, but
+/// not for long: if the main thread doesn't take it in time, it goes to the app as it was typed
+/// and is not looked at again.
+final class WindowsShortcutsFilter: @unchecked Sendable {
+    /// How long the main thread has to take the question (it can still be busy with the
+    /// shortcut before), and then to answer it. Past a second in all the system stops waiting
+    /// for the tap and turns it off.
+    static let startLimit: TimeInterval = 0.4
+    static let finishLimit: TimeInterval = 0.4
+
+    private let gate = OSAllocatedUnfairLock(initialState: WindowsShortcutsGate())
+    private let relay: MainRelay
+    private let clock: () -> TimeInterval
+    private let isTrafficLightClick: (CGPoint) -> Bool
+    /// Set before the tap is installed and only followed on the main thread.
+    fileprivate weak var owner: WindowsShortcutsTap?
+
+    init(relay: MainRelay, clock: @escaping () -> TimeInterval, isTrafficLightClick: @escaping (CGPoint) -> Bool) {
+        self.relay = relay
+        self.clock = clock
+        self.isTrafficLightClick = isTrafficLightClick
+    }
+
+    /// That ⌘Q is still down.
+    func isHolding(_ number: Int) -> Bool { gate.withLock { $0.isQuitHeld && $0.quitHold == number } }
+
+    func setContext(_ context: WindowShortcutRules.Context) { gate.withLock { $0.context = context } }
+
+    func take(key: Int64) { gate.withLock { $0.take(key: key) } }
+
+    /// The system had the tap off for a moment.
+    func interrupted() { change(at: nil) { $0.interrupted() } }
+
+    func key(code: Int64, isDown: Bool, isRepeat: Bool, flags: CGEventFlags,
+             isHotKey: Bool = false) -> WindowsShortcutsGate.Verdict {
+        change(at: clock(), isHotKey: isHotKey) {
+            $0.key(code: code, isDown: isDown, isRepeat: isRepeat, flags: flags)
+        }
+    }
+
+    /// Returns `nil` to swallow the event, or the event itself to let it through. `outlet` is
+    /// where what it becomes is sent, before this returns.
+    func handle(type: CGEventType, event: CGEvent, outlet: KeyOutlet) -> Unmanaged<CGEvent>? {
+        swallows(type, event, outlet) ? nil : Unmanaged.passUnretained(event)
+    }
+
+    private func swallows(_ type: CGEventType, _ event: CGEvent, _ outlet: KeyOutlet) -> Bool {
+        // An event another process posted — Clippy pasting with ⌘V, a launcher replaying a
+        // shortcut, our own ⌘Q — means "run this", not "the user pressed it". Hardware
+        // events carry source pid 0.
+        let isHardware = event.getIntegerValueField(.eventSourceUnixProcessID) == 0
+        let flags = event.flags
+
+        switch type {
+        case .keyDown, .keyUp:
+            guard isHardware else { return false }
+            let time = clock()
+            let code = event.getIntegerValueField(.keyboardEventKeycode)
+            let isDown = type == .keyDown
+            let isRepeat = isDown && event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+
+            let isOurs: Bool
+            switch key(code: code, isDown: isDown, isRepeat: isRepeat, flags: flags) {
+            case .pass: isOurs = false
+            case .swallow, .holdQuit: isOurs = true
+            case .ask(let shortcut): isOurs = ask(shortcut, code: code, flags: flags, outlet: outlet)
+            }
+            if isOurs, isDown {
+                tell { $0.fallback.tapHandled(code: code, at: time) }
+                relay.flush()
+            }
+            return isOurs
+
+        case .flagsChanged:
+            if isHardware { change(at: clock()) { $0.modifiersChanged(flags) } }
+            return false // modifiers always go through
+
+        case .otherMouseDown:
+            let button = event.getIntegerValueField(.mouseEventButtonNumber)
+            guard let direction = gate.withLock({ $0.sideButtonDown(button) }) else { return false }
+            outlet.press(direction == .back ? WindowShortcutRules.keyLeftBracket : WindowShortcutRules.keyRightBracket,
+                         .maskCommand)
+            return true
+
+        case .otherMouseUp:
+            let button = event.getIntegerValueField(.mouseEventButtonNumber)
+            return gate.withLock { $0.sideButtonUp(button) }
+
+        case .leftMouseDown:
+            let point = event.location
+            // Cheap checks first — this runs for every click in the system.
+            guard let mode = gate.withLock({ $0.leftButtonDown(flags: flags, isHardware: isHardware) }),
+                  isTrafficLightClick(point)
+            else { return false }
+            switch ask({ $0.handleGreenButtonClick(at: point, mode: mode) }, otherwise: false) {
+            case .answered(false), .notStarted: return false
+            case .answered(true), .unfinished: break
+            }
+            gate.withLock { $0.takeLeftButton() }
+            return true
+
+        case .leftMouseUp:
+            return gate.withLock { $0.leftButtonUp() }
+
+        default:
+            return false
+        }
+    }
+
+    /// Has the main thread do the shortcut. What it types instead comes back with the answer,
+    /// because only here, and only until this event is let go, can it be put in its place.
+    private func ask(_ shortcut: WindowShortcutRules.Shortcut, code: Int64, flags: CGEventFlags,
+                     outlet: KeyOutlet) -> Bool {
+        typealias Outcome = (isOurs: Bool, presses: [(key: Int64, flags: CGEventFlags)], pid: pid_t)
+        let reply = ask({ owner -> Outcome in
+            var presses: [(key: Int64, flags: CGEventFlags)] = []
+            let pid = owner.frontmostPID
+            let isOurs = owner.perform(shortcut, code: code, flags: flags,
+                                       via: KeyOutlet { presses.append(($0, $1)) })
+            return (isOurs, presses, pid)
+        }, otherwise: (isOurs: false, presses: [], pid: 0), late: { owner, outcome in
+            // The event is gone by now, and the app got nothing. What the key turned out to
+            // be, itself included, goes straight to the app it was pressed in.
+            guard outcome.pid > 0 else { return }
+            let app = owner.fallback.outlet(to: outcome.pid)
+            if outcome.isOurs {
+                outcome.presses.forEach { app.press($0.key, $0.flags) }
+            } else {
+                app.press(code, flags)
+            }
+        })
+
+        switch reply {
+        case .answered(let answer):
+            answer.presses.forEach { outlet.press($0.key, $0.flags) }
+            return answer.isOurs
+        case .notStarted:
+            return false
+        case .unfinished:
+            // It is being done, so the app must not get the key as well, nor its release.
+            take(key: code)
+            return true
+        }
+    }
+
+    /// Changes the gate, and lets the main thread know of a ⌘Q that started or stopped being
+    /// held with that, and when (`nil`: there is no telling). The word of it takes its place in
+    /// line with the lock still held, so two threads can't leave it out of order.
+    private func change<Answer>(at time: TimeInterval?, isHotKey: Bool = false,
+                                _ change: (inout WindowsShortcutsGate) -> Answer) -> Answer {
+        let answer = gate.withLockUnchecked { gate in
+            let wasHeld = gate.isQuitHeld
+            let answer = change(&gate)
+            let number = gate.quitHold
+            if wasHeld, !gate.isQuitHeld {
+                tell { $0.quitHoldEnded(number, at: time) }
+            } else if !wasHeld, gate.isQuitHeld, let time {
+                let held = WindowsShortcutsTap.HeldQuit(number: number, pid: gate.context.frontPID,
+                                                        isFromHotKey: isHotKey)
+                tell { $0.quitHoldBegan(held, at: time) }
+            }
+            return answer
+        }
+        relay.flush()
+        return answer
+    }
+
+    /// Puts work in the main thread's line, dropped if the tap was replaced before it got
+    /// there. `relay.flush()` sends it on its way.
+    private func tell(_ work: @escaping @MainActor (WindowsShortcutsTap) -> Void) {
+        relay.enqueue { [weak self] in
+            guard let self, let owner, owner.filter === self else { return }
+            work(owner)
+        }
+    }
+
+    /// The same, waiting for the answer within the limits above. `late` gets one that came
+    /// after them.
+    private func ask<Answer>(_ question: @escaping @MainActor (WindowsShortcutsTap) -> Answer,
+                             otherwise nothing: Answer,
+                             late: @escaping @MainActor (WindowsShortcutsTap, Answer) -> Void = { _, _ in }
+    ) -> MainRelay.Reply<Answer> {
+        relay.ask(startLimit: Self.startLimit, finishLimit: Self.finishLimit, { [weak self] in
+            guard let self, let owner, owner.filter === self else { return nothing }
+            return question(owner)
+        }, late: { [weak self] answer in
+            guard let owner = self?.owner else { return }
+            late(owner, answer)
+        })
     }
 }
